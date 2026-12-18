@@ -38,6 +38,13 @@ fi
 /usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryUsageDescription ARJ Video Downloader needs Photo Library access to save exported videos into an album." "$PLIST" 2>/dev/null \
   || /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string ARJ Video Downloader needs Photo Library access to save exported videos into an album." "$PLIST"
 
+# Camera & Microphone purpose strings (required by Apple ITMS-90683 for WebView / AVFoundation SDK references)
+/usr/libexec/PlistBuddy -c "Set :NSCameraUsageDescription ARJ Video Downloader may allow websites you visit in the in-app browser to access the camera if you choose to upload photos or videos." "$PLIST" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string ARJ Video Downloader may allow websites you visit in the in-app browser to access the camera if you choose to upload photos or videos." "$PLIST"
+
+/usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription ARJ Video Downloader may allow websites you visit in the in-app browser to access the microphone if you choose to record audio or video." "$PLIST" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string ARJ Video Downloader may allow websites you visit in the in-app browser to access the microphone if you choose to record audio or video." "$PLIST"
+
 # Declare non-exempt encryption as false so TestFlight doesn't stall on export compliance
 /usr/libexec/PlistBuddy -c "Set :ITSAppUsesNonExemptEncryption false" "$PLIST" 2>/dev/null \
   || /usr/libexec/PlistBuddy -c "Add :ITSAppUsesNonExemptEncryption bool false" "$PLIST"
