@@ -8,10 +8,11 @@ PODFILE="ios/Podfile"
 
 echo "==> Configuring iOS app for Bundle ID: $BUNDLE_ID"
 
-# 1. Update Bundle ID for Runner target (keep RunnerTests distinct)
+# 1. Update Bundle ID and minimum iOS deployment target in Xcode project
 if [ -f "$PBXPROJ" ]; then
   sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER = com\.arj\.arjVideoDownloader;/PRODUCT_BUNDLE_IDENTIFIER = ${BUNDLE_ID};/g" "$PBXPROJ"
   sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER = com\.arj\.arjVideoDownloader\.RunnerTests;/PRODUCT_BUNDLE_IDENTIFIER = ${BUNDLE_ID}.RunnerTests;/g" "$PBXPROJ"
+  sed -i '' "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]*;/IPHONEOS_DEPLOYMENT_TARGET = 15.0;/g" "$PBXPROJ"
 fi
 
 # 2. Configure Info.plist
@@ -23,21 +24,25 @@ fi
 /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST"
 /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST"
 
-# Allow saving/sharing videos and accessing app folder in Apple Files
-/usr/libexec/PlistBuddy -c "Set :UIFileSharingEnabled true" "$PLIST" 2>/dev/null \
-  || /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST"
+# Keep downloaded videos private inside the app (hidden from Apple Files)
+/usr/libexec/PlistBuddy -c "Set :UIFileSharingEnabled false" "$PLIST" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool false" "$PLIST"
 
-/usr/libexec/PlistBuddy -c "Set :LSSupportsOpeningDocumentsInPlace true" "$PLIST" 2>/dev/null \
-  || /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :LSSupportsOpeningDocumentsInPlace false" "$PLIST" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool false" "$PLIST"
 
-/usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryAddUsageDescription ARJ Video Downloader membutuhkan izin untuk menyimpan video yang diunduh ke Galeri." "$PLIST" 2>/dev/null \
-  || /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string ARJ Video Downloader membutuhkan izin untuk menyimpan video yang diunduh ke Galeri." "$PLIST"
+# Photo Library permissions (used only if user manually exports a video copy to Photos)
+/usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryAddUsageDescription ARJ Video Downloader needs permission to export a copy of a downloaded video to your Photo Library." "$PLIST" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryAddUsageDescription string ARJ Video Downloader needs permission to export a copy of a downloaded video to your Photo Library." "$PLIST"
+
+/usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryUsageDescription ARJ Video Downloader needs Photo Library access to save exported videos into an album." "$PLIST" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string ARJ Video Downloader needs Photo Library access to save exported videos into an album." "$PLIST"
 
 # Declare non-exempt encryption as false so TestFlight doesn't stall on export compliance
 /usr/libexec/PlistBuddy -c "Set :ITSAppUsesNonExemptEncryption false" "$PLIST" 2>/dev/null \
   || /usr/libexec/PlistBuddy -c "Add :ITSAppUsesNonExemptEncryption bool false" "$PLIST"
 
-# 3. Ensure minimum iOS 15.0 in Podfile
+# 3. Ensure minimum iOS 15.0 in Podfile (required by ffmpeg_kit_flutter_new_min & modern plugins)
 if [ -f "$PODFILE" ]; then
   sed -i '' "s/# platform :ios, '[0-9.]*'/platform :ios, '15.0'/g" "$PODFILE"
   sed -i '' "s/platform :ios, '[0-9.]*'/platform :ios, '15.0'/g" "$PODFILE"

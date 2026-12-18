@@ -3,7 +3,9 @@ import 'package:flutter/material.dart';
 import 'screens/browser_screen.dart';
 import 'screens/downloads_screen.dart';
 import 'screens/library_screen.dart';
+import 'services/bookmark_service.dart';
 import 'services/download_service.dart';
+import 'services/history_service.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -19,17 +21,23 @@ class ArjVideoDownloaderApp extends StatefulWidget {
 
 class _ArjVideoDownloaderAppState extends State<ArjVideoDownloaderApp> {
   final DownloadService _downloadService = DownloadService();
+  final BookmarkService _bookmarkService = BookmarkService();
+  final HistoryService _historyService = HistoryService();
   int _selectedIndex = 0;
 
   @override
   void initState() {
     super.initState();
     _downloadService.init();
+    _bookmarkService.init();
+    _historyService.init();
   }
 
   @override
   void dispose() {
     _downloadService.dispose();
+    _bookmarkService.dispose();
+    _historyService.dispose();
     super.dispose();
   }
 
@@ -56,6 +64,8 @@ class _ArjVideoDownloaderAppState extends State<ArjVideoDownloaderApp> {
           children: [
             BrowserScreen(
               downloadService: _downloadService,
+              bookmarkService: _bookmarkService,
+              historyService: _historyService,
               onOpenDownloads: () => setState(() => _selectedIndex = 1),
             ),
             DownloadsScreen(downloadService: _downloadService),
@@ -66,6 +76,7 @@ class _ArjVideoDownloaderAppState extends State<ArjVideoDownloaderApp> {
           listenable: _downloadService,
           builder: (context, _) {
             final activeCount = _downloadService.activeDownloads.length;
+            final vaultCount = _downloadService.completedDownloads.length;
             return NavigationBar(
               selectedIndex: _selectedIndex,
               onDestinationSelected: (idx) =>
@@ -85,10 +96,18 @@ class _ArjVideoDownloaderAppState extends State<ArjVideoDownloaderApp> {
                   selectedIcon: const Icon(Icons.downloading),
                   label: 'Downloads',
                 ),
-                const NavigationDestination(
-                  icon: Icon(Icons.video_library_outlined),
-                  selectedIcon: Icon(Icons.video_library),
-                  label: 'Library',
+                NavigationDestination(
+                  icon: Badge(
+                    isLabelVisible: vaultCount > 0,
+                    label: Text('$vaultCount'),
+                    child: const Icon(Icons.lock_outline),
+                  ),
+                  selectedIcon: Badge(
+                    isLabelVisible: vaultCount > 0,
+                    label: Text('$vaultCount'),
+                    child: const Icon(Icons.lock),
+                  ),
+                  label: 'Private',
                 ),
               ],
             );

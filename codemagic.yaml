@@ -12,7 +12,7 @@ workflows:
       vars:
         BUNDLE_ID: "com.arj.videodownloader"
         # Ganti dengan Apple ID numerik dari App Store Connect (App Information -> Apple ID)
-        APP_STORE_APPLE_ID: 0000000000
+        APP_STORE_APPLE_ID: 6849096816
       flutter: stable
       xcode: latest
       cocoapods: default
@@ -33,7 +33,7 @@ workflows:
           flutter test
       - name: Install CocoaPods dependencies
         script: |
-          cd ios && pod install
+          cd ios && pod install --repo-update
       - name: Set up code signing settings on Xcode project
         script: |
           xcode-project use-profiles
@@ -41,9 +41,9 @@ workflows:
         script: |
           LATEST_BUILD_NUMBER=$(app-store-connect get-latest-testflight-build-number "$APP_STORE_APPLE_ID" 2>/dev/null || echo 0)
           NEXT_BUILD_NUMBER=$((LATEST_BUILD_NUMBER + 1))
-          echo "Building version 0.1.0 ($NEXT_BUILD_NUMBER)"
+          echo "Building version 0.2.0 ($NEXT_BUILD_NUMBER)"
           flutter build ipa --release \
-            --build-name=0.1.0 \
+            --build-name=0.2.0 \
             --build-number=$NEXT_BUILD_NUMBER \
             --export-options-plist=/Users/builder/export_options.plist
     artifacts:

@@ -11,6 +11,11 @@ build/
 .vscode/
 *.iml
 
+# Sensitive signing & API keys (never commit to git)
+*.p8
+*.p12
+*.mobileprovision
+
 # Generated platform folders (generated cleanly on Codemagic via flutter create)
 ios/
 android/

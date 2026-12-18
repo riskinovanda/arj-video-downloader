@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:gal/gal.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../models/download_item.dart';
 import '../services/download_service.dart';
 import 'video_player_screen.dart';
 
@@ -24,84 +26,211 @@ class LibraryScreen extends StatelessWidget {
     return '${value.toStringAsFixed(1)} ${units[unitIdx]}';
   }
 
+  Future<void> _exportToGallery(BuildContext context, DownloadItem item) async {
+    final filePath = item.filePath;
+    if (filePath == null) return;
+    final messenger = ScaffoldMessenger.of(context);
+
+    try {
+      await Gal.putVideo(filePath, album: 'ARJ Video Downloader');
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('Video copy exported to Photos.'),
+        ),
+      );
+    } on GalException catch (e) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('Failed to export to Photos: ${e.type.message}'),
+        ),
+      );
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(content: Text('Failed to export to Photos: $e')),
+      );
+    }
+  }
+
+  Future<void> _showRenameDialog(
+    BuildContext context,
+    DownloadItem item,
+  ) async {
+    final controller = TextEditingController(text: item.title);
+    final newTitle = await showDialog<String>(
+      context: context,
+      builder: (dialogCtx) {
+        return AlertDialog(
+          title: const Text('Rename Video'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            decoration: const InputDecoration(
+              hintText: 'Enter new title',
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.of(dialogCtx).pop(controller.text.trim()),
+              child: const Text('Save'),
+            ),
+          ],
+        );
+      },
+    );
+    controller.dispose();
+
+    if (newTitle != null && newTitle.isNotEmpty) {
+      await downloadService.renameDownload(item.id, newTitle);
+    }
+  }
+
+  void _openPlayer(BuildContext context, DownloadItem item) {
+    if (item.filePath == null) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => VideoPlayerScreen(
+          title: item.title,
+          filePath: item.filePath!,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Library'),
+        title: const Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.lock_outline, size: 20),
+            SizedBox(width: 8),
+            Text('Private Videos'),
+          ],
+        ),
       ),
       body: ListenableBuilder(
         listenable: downloadService,
         builder: (context, _) {
           final videos = downloadService.completedDownloads;
-          if (videos.isEmpty) {
-            return const Center(
-              child: Padding(
-                padding: EdgeInsets.all(24),
-                child: Text(
-                  'Belum ada video tersimpan.\nVideo yang selesai diunduh akan muncul di sini.',
-                  textAlign: TextAlign.center,
+          final totalSize = _formatBytes(downloadService.totalVaultBytes);
+
+          return Column(
+            children: [
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 10,
+                ),
+                color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.shield_outlined,
+                      size: 18,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Private in-app storage (hidden from Files & Photos) • ${videos.length} ${videos.length == 1 ? 'video' : 'videos'} ($totalSize)',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            );
-          }
+              Expanded(
+                child: videos.isEmpty
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Text(
+                            'No private videos yet.\nDownloaded videos are stored privately here and remain hidden from Apple Files and Photos.',
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                      )
+                    : ListView.separated(
+                        padding: const EdgeInsets.all(12),
+                        itemCount: videos.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 8),
+                        itemBuilder: (context, index) {
+                          final item = videos[index];
+                          final extLabel =
+                              item.filePath?.split('.').last.toUpperCase() ??
+                                  item.format.name.toUpperCase();
 
-          return ListView.separated(
-            padding: const EdgeInsets.all(12),
-            itemCount: videos.length,
-            separatorBuilder: (_, __) => const SizedBox(height: 8),
-            itemBuilder: (context, index) {
-              final item = videos[index];
-              return Card(
-                child: ListTile(
-                  leading: const CircleAvatar(
-                    child: Icon(Icons.play_arrow),
-                  ),
-                  title: Text(
-                    item.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  subtitle: Text(
-                    '${item.format.name.toUpperCase()} • ${_formatBytes(item.totalBytes)}',
-                  ),
-                  onTap: item.filePath == null
-                      ? null
-                      : () {
-                          Navigator.of(context).push(
-                            MaterialPageRoute<void>(
-                              builder: (_) => VideoPlayerScreen(
-                                title: item.title,
-                                filePath: item.filePath!,
+                          return Card(
+                            child: ListTile(
+                              leading: const CircleAvatar(
+                                child: Icon(Icons.play_arrow),
+                              ),
+                              title: Text(
+                                item.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: Text(
+                                '$extLabel • ${_formatBytes(item.totalBytes)}',
+                              ),
+                              onTap: () => _openPlayer(context, item),
+                              trailing: PopupMenuButton<String>(
+                                onSelected: (value) async {
+                                  if (value == 'play') {
+                                    _openPlayer(context, item);
+                                  } else if (value == 'rename') {
+                                    await _showRenameDialog(context, item);
+                                  } else if (value == 'export_gallery') {
+                                    await _exportToGallery(context, item);
+                                  } else if (value == 'share' &&
+                                      item.filePath != null) {
+                                    await Share.shareXFiles(
+                                      [XFile(item.filePath!)],
+                                      text: item.title,
+                                    );
+                                  } else if (value == 'delete') {
+                                    await downloadService
+                                        .deleteDownload(item.id);
+                                  }
+                                },
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(
+                                    value: 'play',
+                                    child: Text('Play in App'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'rename',
+                                    child: Text('Rename'),
+                                  ),
+                                  PopupMenuDivider(),
+                                  PopupMenuItem(
+                                    value: 'export_gallery',
+                                    child: Text('Export Copy to Photos'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'share',
+                                    child: Text('Share Copy'),
+                                  ),
+                                  PopupMenuDivider(),
+                                  PopupMenuItem(
+                                    value: 'delete',
+                                    child: Text('Delete'),
+                                  ),
+                                ],
                               ),
                             ),
                           );
                         },
-                  trailing: PopupMenuButton<String>(
-                    onSelected: (value) async {
-                      if (value == 'share' && item.filePath != null) {
-                        await Share.shareXFiles(
-                          [XFile(item.filePath!)],
-                          text: item.title,
-                        );
-                      } else if (value == 'delete') {
-                        await downloadService.deleteDownload(item.id);
-                      }
-                    },
-                    itemBuilder: (_) => const [
-                      PopupMenuItem(
-                        value: 'share',
-                        child: Text('Simpan / Bagikan'),
                       ),
-                      PopupMenuItem(
-                        value: 'delete',
-                        child: Text('Hapus'),
-                      ),
-                    ],
-                  ),
-                ),
-              );
-            },
+              ),
+            ],
           );
         },
       ),

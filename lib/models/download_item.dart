@@ -3,6 +3,7 @@ import 'detected_media.dart';
 enum DownloadStatus {
   queued,
   downloading,
+  muxing,
   completed,
   failed,
   cancelled,
@@ -38,6 +39,11 @@ class DownloadItem {
     this.errorMessage,
     required this.createdAt,
   });
+
+  bool get isInProgress =>
+      status == DownloadStatus.queued ||
+      status == DownloadStatus.downloading ||
+      status == DownloadStatus.muxing;
 
   DownloadItem copyWith({
     String? title,

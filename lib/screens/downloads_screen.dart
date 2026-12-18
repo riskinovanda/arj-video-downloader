@@ -38,7 +38,7 @@ class DownloadsScreen extends StatelessWidget {
               child: Padding(
                 padding: EdgeInsets.all(24),
                 child: Text(
-                  'Belum ada unduhan aktif.\nBuka tab Browser dan putar video untuk mulai mendeteksi.',
+                  'No active downloads yet.\nOpen the Browser tab and play a video to start detecting streams.',
                   textAlign: TextAlign.center,
                 ),
               ),
@@ -56,27 +56,30 @@ class DownloadsScreen extends StatelessWidget {
               String subtitle;
               switch (item.status) {
                 case DownloadStatus.queued:
-                  subtitle = 'Menunggu antrian...';
+                  subtitle = 'Queued...';
                   break;
                 case DownloadStatus.downloading:
                   if (item.totalSegments > 0) {
                     subtitle =
-                        '$percent% • Segmen ${item.completedSegments}/${item.totalSegments} (${_formatBytes(item.receivedBytes)})';
+                        '$percent% • Segments ${item.completedSegments}/${item.totalSegments} (${_formatBytes(item.receivedBytes)})';
                   } else if (item.totalBytes > 0) {
                     subtitle =
                         '$percent% • ${_formatBytes(item.receivedBytes)} / ${_formatBytes(item.totalBytes)}';
                   } else {
-                    subtitle = 'Mengunduh... ${_formatBytes(item.receivedBytes)}';
+                    subtitle = 'Downloading... ${_formatBytes(item.receivedBytes)}';
                   }
                   break;
+                case DownloadStatus.muxing:
+                  subtitle = 'Merging video & audio into MP4...';
+                  break;
                 case DownloadStatus.failed:
-                  subtitle = item.errorMessage ?? 'Unduhan gagal.';
+                  subtitle = item.errorMessage ?? 'Download failed.';
                   break;
                 case DownloadStatus.cancelled:
-                  subtitle = 'Dibatalkan.';
+                  subtitle = 'Cancelled.';
                   break;
                 case DownloadStatus.completed:
-                  subtitle = 'Selesai';
+                  subtitle = 'Completed';
                   break;
               }
 
@@ -96,28 +99,36 @@ class DownloadsScreen extends StatelessWidget {
                               style: Theme.of(context).textTheme.titleSmall,
                             ),
                           ),
-                          if (item.status == DownloadStatus.downloading ||
-                              item.status == DownloadStatus.queued)
+                          if (item.isInProgress)
                             IconButton(
                               icon: const Icon(Icons.close),
-                              tooltip: 'Batalkan',
+                              tooltip: 'Cancel',
                               onPressed: () =>
                                   downloadService.cancelDownload(item.id),
                             )
-                          else
+                          else ...[
+                            if (downloadService.canRetry(item.id))
+                              IconButton(
+                                icon: const Icon(Icons.refresh),
+                                tooltip: 'Retry',
+                                onPressed: () =>
+                                    downloadService.retryDownload(item.id),
+                              ),
                             IconButton(
                               icon: const Icon(Icons.delete_outline),
-                              tooltip: 'Hapus',
+                              tooltip: 'Delete',
                               onPressed: () =>
                                   downloadService.deleteDownload(item.id),
                             ),
+                          ],
                         ],
                       ),
                       const SizedBox(height: 6),
-                      if (item.status == DownloadStatus.downloading ||
-                          item.status == DownloadStatus.queued)
+                      if (item.isInProgress)
                         LinearProgressIndicator(
-                          value: item.progress > 0 ? item.progress : null,
+                          value: item.status == DownloadStatus.muxing
+                              ? null
+                              : (item.progress > 0 ? item.progress : null),
                         ),
                       const SizedBox(height: 6),
                       Text(
