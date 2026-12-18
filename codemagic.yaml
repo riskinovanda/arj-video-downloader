@@ -1,0 +1,55 @@
+workflows:
+  ios-testflight:
+    name: ARJ Video Downloader (iOS TestFlight)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    integrations:
+      app_store_connect: arj_app_store_connect
+    environment:
+      ios_signing:
+        distribution_type: app_store
+        bundle_identifier: com.arj.videodownloader
+      vars:
+        BUNDLE_ID: "com.arj.videodownloader"
+        # Ganti dengan Apple ID numerik dari App Store Connect (App Information -> Apple ID)
+        APP_STORE_APPLE_ID: 0000000000
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+    scripts:
+      - name: Generate iOS platform files
+        script: |
+          flutter create --platforms=ios --org com.arj --project-name arj_video_downloader .
+      - name: Configure iOS Info.plist, Bundle ID, and Podfile
+        script: |
+          chmod +x scripts/configure_ios.sh
+          ./scripts/configure_ios.sh "$BUNDLE_ID"
+      - name: Get Flutter packages
+        script: |
+          flutter pub get
+      - name: Analyze & run unit tests
+        script: |
+          flutter analyze
+          flutter test
+      - name: Install CocoaPods dependencies
+        script: |
+          cd ios && pod install
+      - name: Set up code signing settings on Xcode project
+        script: |
+          xcode-project use-profiles
+      - name: Build IPA for TestFlight
+        script: |
+          LATEST_BUILD_NUMBER=$(app-store-connect get-latest-testflight-build-number "$APP_STORE_APPLE_ID" 2>/dev/null || echo 0)
+          NEXT_BUILD_NUMBER=$((LATEST_BUILD_NUMBER + 1))
+          echo "Building version 0.1.0 ($NEXT_BUILD_NUMBER)"
+          flutter build ipa --release \
+            --build-name=0.1.0 \
+            --build-number=$NEXT_BUILD_NUMBER \
+            --export-options-plist=/Users/builder/export_options.plist
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+    publishing:
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: true
