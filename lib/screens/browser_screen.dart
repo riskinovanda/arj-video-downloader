@@ -1667,7 +1667,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
         final newUrl = url?.toString() ?? '';
         setState(() {
           if (newUrl.isNotEmpty) {
+            final prevHost = Uri.tryParse(tab.url)?.host;
+            final newHost = Uri.tryParse(newUrl)?.host;
             tab.url = newUrl;
+            if (newHost != null && newHost.isNotEmpty && newHost != prevHost) {
+              tab.title = newHost;
+            }
             if (tab == _activeTab) {
               _urlController.text = newUrl;
             }
@@ -1675,6 +1680,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
           tab.clearDetectedMedia();
         });
         _updateNavButtons(tab);
+      },
+      onTitleChanged: (controller, title) {
+        if (!mounted || title == null || title.trim().isEmpty) return;
+        setState(() {
+          tab.title = title.trim();
+        });
       },
       onLoadStop: (controller, url) async {
         final title = await controller.getTitle() ?? '';

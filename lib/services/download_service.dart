@@ -313,10 +313,59 @@ class DownloadService extends ChangeNotifier {
     return candidates;
   }
 
-  /// Strips disguised image/junk headers (e.g. PNG/GIF/JPEG bytes) that some
+  static bool _isSameHost(String? urlA, String? urlB) {
+    if (urlA == null || urlB == null) return false;
+    final hostA = Uri.tryParse(urlA)?.host.toLowerCase();
+    final hostB = Uri.tryParse(urlB)?.host.toLowerCase();
+    if (hostA == null || hostB == null || hostA.isEmpty || hostB.isEmpty) {
+      return false;
+    }
+    return hostA == hostB;
+  }
+
+  List<Map<String, String>> _buildSegmentHeaderCandidates(
+    Map<String, String> baseHeaders,
+    String segmentUrl,
+    String playlistUrl,
+  ) {
+    final sameHost = _isSameHost(segmentUrl, playlistUrl);
+    final ua = baseHeaders['User-Agent'] ?? baseHeaders['user-agent'];
+
+    // Clean headers without leaking cookies/origin from the embed site to third-party CDNs
+    final cleanNoCookie = <String, String>{
+      'Accept': '*/*',
+      if (ua != null && ua.isNotEmpty) 'User-Agent': ua,
+    };
+
+    if (!sameHost) {
+      final candidates = <Map<String, String>>[cleanNoCookie];
+      final referer = baseHeaders['Referer'] ?? baseHeaders['referer'];
+      final refUri = referer != null ? Uri.tryParse(referer) : null;
+      if (refUri != null &&
+          (refUri.scheme == 'http' || refUri.scheme == 'https') &&
+          refUri.hasAuthority) {
+        candidates.add(<String, String>{
+          ...cleanNoCookie,
+          'Referer': '${refUri.origin}/',
+        });
+      }
+      candidates.add(<String, String>{
+        'Accept': '*/*',
+        ...baseHeaders,
+      });
+      return candidates;
+    }
+
+    return [
+      ..._buildHeaderCandidates(baseHeaders, segmentUrl),
+      cleanNoCookie,
+    ];
+  }
+
+  /// Strips disguised image/junk headers (e.g. PNG/GIF/JPEG/WebP bytes) that
   /// obfuscated embed players prepend before valid 188-byte MPEG-TS packets.
   static List<int> stripFakeSegmentHeader(List<int> bytes) {
-    if (bytes.length < 380) return bytes;
+    if (bytes.length < 377) return bytes;
     // Fast path: already starts with MPEG-TS sync byte 0x47
     if (bytes[0] == 0x47) return bytes;
     // Fast path: ISO BMFF / fMP4 box (ftyp / styp / moof / sidx / mdat)
@@ -332,11 +381,13 @@ class DownloadService extends ChangeNotifier {
       }
     }
 
-    final maxScan = bytes.length - 377 < 2048 ? bytes.length - 377 : 2048;
+    final hasThreePackets = bytes.length >= 565;
+    final limitOffset = hasThreePackets ? bytes.length - 377 : bytes.length - 189;
+    final maxScan = limitOffset < 32768 ? limitOffset : 32768;
     for (var i = 1; i <= maxScan; i++) {
       if (bytes[i] == 0x47 &&
           bytes[i + 188] == 0x47 &&
-          bytes[i + 376] == 0x47) {
+          (!hasThreePackets || bytes[i + 376] == 0x47)) {
         return bytes.sublist(i);
       }
     }
@@ -688,6 +739,7 @@ class DownloadService extends ChangeNotifier {
     required Directory workDir,
     required String prefix,
     required String outputFilePath,
+    required String playlistUrl,
     required Map<String, String> headers,
     required CancelToken cancelToken,
     required void Function(int completedDelta, int bytesDelta) onSegmentDone,
@@ -696,11 +748,29 @@ class DownloadService extends ChangeNotifier {
   }) async {
     final keyCache = <String, Uint8List>{};
     var nextTaskCursor = 0;
+    var succeededCount = 0;
+    var skippedCount = 0;
+    // Allow skipping occasional dead/404/bait segments on large playlists (up to 5%, max 25)
+    final maxAllowedSkips = tasks.length >= 10
+        ? (tasks.length * 0.05).ceil().clamp(1, 25).toInt()
+        : 0;
     Object? firstError;
+
+    bool isMissingSegmentError(Object err) {
+      if (err is DioException) {
+        final code = err.response?.statusCode;
+        return code == 404 || code == 410;
+      }
+      return false;
+    }
 
     Future<List<int>> fetchWithRetry(_SegmentFetchTask task) async {
       Object? lastErr;
-      final headerFallbacks = _buildHeaderCandidates(headers, task.url);
+      final headerFallbacks = _buildSegmentHeaderCandidates(
+        headers,
+        task.url,
+        playlistUrl,
+      );
       for (var attempt = 1; attempt <= _maxSegmentRetries; attempt++) {
         if (cancelToken.isCancelled) {
           throw DioException.requestCancelled(
@@ -733,7 +803,7 @@ class DownloadService extends ChangeNotifier {
           if (task.key != null && task.key!.isAes128) {
             final keyBytes = await _fetchAesKey(
               task.key!.uri!,
-              activeHeaders,
+              headers,
               keyCache,
               cancelToken,
             );
@@ -782,8 +852,21 @@ class DownloadService extends ChangeNotifier {
           final bytes = await fetchWithRetry(task);
           final partFile = File(p.join(workDir.path, '${prefix}_${task.index}.part'));
           await partFile.writeAsBytes(bytes, flush: false);
+          succeededCount++;
           onSegmentDone(1, bytes.length);
         } catch (e) {
+          if (e is DioException && CancelToken.isCancel(e)) {
+            firstError ??= e;
+            return;
+          }
+          if (isMissingSegmentError(e) && skippedCount < maxAllowedSkips) {
+            skippedCount++;
+            traceLog?.writeln(
+              'Skipped missing segment[$prefix#${task.index}] ($skippedCount/$maxAllowedSkips allowed)',
+            );
+            onSegmentDone(1, 0);
+            continue;
+          }
           firstError ??= e;
           return;
         }
@@ -797,6 +880,9 @@ class DownloadService extends ChangeNotifier {
 
     if (firstError != null) {
       throw firstError!;
+    }
+    if (succeededCount == 0) {
+      throw Exception('All video segments failed to download.');
     }
     if (cancelToken.isCancelled) {
       throw DioException.requestCancelled(
@@ -1016,6 +1102,7 @@ class DownloadService extends ChangeNotifier {
         workDir: workDir,
         prefix: 'v',
         outputFilePath: tempVideoPath,
+        playlistUrl: playlistUrl,
         headers: effectiveHeaders,
         cancelToken: cancelToken,
         onSegmentDone: reportProgress,
@@ -1037,6 +1124,7 @@ class DownloadService extends ChangeNotifier {
           workDir: workDir,
           prefix: 'a',
           outputFilePath: tempAudioPath,
+          playlistUrl: effectiveAudioUrl ?? playlistUrl,
           headers: effectiveHeaders,
           cancelToken: cancelToken,
           onSegmentDone: reportProgress,
@@ -1264,6 +1352,7 @@ class DownloadService extends ChangeNotifier {
         workDir: workDir,
         prefix: 'dv',
         outputFilePath: tempVideoPath,
+        playlistUrl: manifestUrl,
         headers: effectiveHeaders,
         cancelToken: cancelToken,
         onSegmentDone: reportProgress,
@@ -1279,6 +1368,7 @@ class DownloadService extends ChangeNotifier {
           workDir: workDir,
           prefix: 'da',
           outputFilePath: tempAudioPath,
+          playlistUrl: manifestUrl,
           headers: effectiveHeaders,
           cancelToken: cancelToken,
           onSegmentDone: reportProgress,
