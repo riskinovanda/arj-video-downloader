@@ -209,12 +209,25 @@ class HlsParser {
   }
 
   static HlsParseResult parse(String content, String baseUrl) {
+    final cleanedContent = content.replaceFirst('\uFEFF', '');
     final baseUri = Uri.parse(baseUrl);
-    final lines = content
+    final lines = cleanedContent
         .split(RegExp(r'\r?\n'))
         .map((l) => l.trim())
         .where((l) => l.isNotEmpty)
         .toList();
+
+    final hasM3uMarker = lines.any(
+      (l) =>
+          l.startsWith('#EXTM3U') ||
+          l.startsWith('#EXTINF') ||
+          l.startsWith('#EXT-X-STREAM-INF'),
+    );
+    if (!hasM3uMarker) {
+      throw const FormatException(
+        'Server did not return a valid M3U8 playlist (possible Cloudflare or expired link).',
+      );
+    }
 
     final isMaster = lines.any((l) => l.startsWith('#EXT-X-STREAM-INF'));
 

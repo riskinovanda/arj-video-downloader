@@ -14,6 +14,7 @@ class DetectedMedia {
   final String pageUrl;
   final String? mimeType;
   final int? contentLength;
+  final String? manifestBody;
   final DateTime detectedAt;
   final Map<String, String> headers;
 
@@ -25,6 +26,7 @@ class DetectedMedia {
     required this.pageUrl,
     this.mimeType,
     this.contentLength,
+    this.manifestBody,
     required this.detectedAt,
     this.headers = const {},
   });
@@ -139,23 +141,47 @@ class DetectedMedia {
     return '${value.toStringAsFixed(1)} ${units[unitIdx]}';
   }
 
+  bool get _hasAuthoritativeFrameContext =>
+      source.startsWith('fetch') ||
+      source.startsWith('xhr') ||
+      source.startsWith('dom');
+
   DetectedMedia merge(DetectedMedia other) {
-    final mergedHeaders = <String, String>{
-      ...headers,
-      ...other.headers,
-    };
+    // Never let a top-level native/performance event overwrite the exact
+    // iframe Referer/Origin/pageUrl captured by in-frame fetch/XHR hooks.
+    final preferOtherContext =
+        !_hasAuthoritativeFrameContext && other._hasAuthoritativeFrameContext;
+
+    final mergedHeaders = preferOtherContext
+        ? <String, String>{...headers, ...other.headers}
+        : <String, String>{...other.headers, ...headers};
+
+    final effectivePageUrl = preferOtherContext
+        ? (other.pageUrl.trim().isNotEmpty ? other.pageUrl : pageUrl)
+        : (pageUrl.trim().isNotEmpty ? pageUrl : other.pageUrl);
+
+    final effectivePageTitle = preferOtherContext
+        ? (other.pageTitle.trim().isNotEmpty ? other.pageTitle : pageTitle)
+        : (pageTitle.trim().isNotEmpty ? pageTitle : other.pageTitle);
+
+    final effectiveManifestBody =
+        (manifestBody != null && manifestBody!.isNotEmpty)
+            ? manifestBody
+            : other.manifestBody;
+
     return DetectedMedia(
       url: url,
       format: format != MediaFormat.unknown ? format : other.format,
-      source: source,
-      pageTitle: pageTitle.trim().isNotEmpty ? pageTitle : other.pageTitle,
-      pageUrl: pageUrl.trim().isNotEmpty ? pageUrl : other.pageUrl,
+      source: preferOtherContext ? other.source : source,
+      pageTitle: effectivePageTitle,
+      pageUrl: effectivePageUrl,
       mimeType: (mimeType != null && mimeType!.isNotEmpty)
           ? mimeType
           : other.mimeType,
       contentLength: (contentLength != null && contentLength! > 0)
           ? contentLength
           : other.contentLength,
+      manifestBody: effectiveManifestBody,
       detectedAt: detectedAt,
       headers: mergedHeaders,
     );
@@ -167,6 +193,7 @@ class DetectedMedia {
     int? contentLength,
     String? mimeType,
     String? pageTitle,
+    String? manifestBody,
   }) {
     return DetectedMedia(
       url: url,
@@ -176,6 +203,7 @@ class DetectedMedia {
       pageUrl: pageUrl,
       mimeType: mimeType ?? this.mimeType,
       contentLength: contentLength ?? this.contentLength,
+      manifestBody: manifestBody ?? this.manifestBody,
       detectedAt: detectedAt,
       headers: headers ?? this.headers,
     );

@@ -76,20 +76,28 @@ class BrowserScreen extends StatefulWidget {
 
 class _BrowserScreenState extends State<BrowserScreen> {
   static const String _homeUrl = 'https://www.google.com';
-  static const String _desktopUserAgent =
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15';
+  static const String _mobileSafariUserAgent =
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
+  static const String _desktopSafariUserAgent =
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
 
   final TextEditingController _urlController = TextEditingController(
     text: _homeUrl,
   );
+  final FocusNode _urlFocusNode = FocusNode();
 
   final List<_BrowserTab> _tabs = [];
   int _activeTabIndex = 0;
   int _tabCounter = 0;
   bool _isDesktopMode = false;
+  bool _adBlockerEnabled = true;
+  bool _safeSnifferMode = false;
   bool _isInspectingManifest = false;
+  String? _inspectingMediaUrl;
 
   _BrowserTab get _activeTab => _tabs[_activeTabIndex];
+  String get _activeUserAgent =>
+      _isDesktopMode ? _desktopSafariUserAgent : _mobileSafariUserAgent;
 
   @override
   void initState() {
@@ -100,6 +108,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
   @override
   void dispose() {
     _urlController.dispose();
+    _urlFocusNode.dispose();
     super.dispose();
   }
 
@@ -188,14 +197,17 @@ class _BrowserScreenState extends State<BrowserScreen> {
         .toList();
   }
 
+  UserScript _buildMainUserScript() {
+    return UserScript(
+      source: MediaSnifferScript.buildSource(safeMode: _safeSnifferMode),
+      injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+      forMainFrameOnly: false,
+      groupName: 'arj_sniffer',
+    );
+  }
+
   UnmodifiableListView<UserScript> _buildUserScripts() {
-    return UnmodifiableListView<UserScript>([
-      UserScript(
-        source: MediaSnifferScript.source,
-        injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
-        forMainFrameOnly: false,
-      ),
-    ]);
+    return UnmodifiableListView<UserScript>([_buildMainUserScript()]);
   }
 
   Uri? _resolveInputToUri(String raw) {
@@ -225,10 +237,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final nextMode = !_isDesktopMode;
     setState(() => _isDesktopMode = nextMode);
 
+    final nextUa =
+        nextMode ? _desktopSafariUserAgent : _mobileSafariUserAgent;
     for (final tab in _tabs) {
       await tab.controller?.setSettings(
         settings: InAppWebViewSettings(
-          userAgent: nextMode ? _desktopUserAgent : '',
+          userAgent: nextUa,
           preferredContentMode: nextMode
               ? UserPreferredContentMode.DESKTOP
               : UserPreferredContentMode.MOBILE,
@@ -240,8 +254,60 @@ class _BrowserScreenState extends State<BrowserScreen> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
+        behavior: SnackBarBehavior.floating,
         content: Text(
-          nextMode ? 'Desktop mode enabled' : 'Mobile mode enabled',
+          nextMode ? 'Desktop mode enabled' : 'Mobile Safari mode enabled',
+        ),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  Future<void> _toggleAdBlocker() async {
+    final nextEnabled = !_adBlockerEnabled;
+    setState(() => _adBlockerEnabled = nextEnabled);
+
+    final blockers = nextEnabled ? _buildContentBlockers() : <ContentBlocker>[];
+    for (final tab in _tabs) {
+      await tab.controller?.setSettings(
+        settings: InAppWebViewSettings(contentBlockers: blockers),
+      );
+    }
+    await _activeTab.controller?.reload();
+
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text(
+          nextEnabled
+              ? 'Ad-Blocker enabled'
+              : 'Ad-Blocker disabled (helps with anti-adblock sites)',
+        ),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  Future<void> _toggleSafeSnifferMode() async {
+    final nextSafe = !_safeSnifferMode;
+    setState(() => _safeSnifferMode = nextSafe);
+
+    final updatedScript = _buildMainUserScript();
+    for (final tab in _tabs) {
+      await tab.controller?.removeAllUserScripts();
+      await tab.controller?.addUserScript(userScript: updatedScript);
+    }
+    await _activeTab.controller?.reload();
+
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text(
+          nextSafe
+              ? 'Safe Sniffer enabled (non-invasive player mode)'
+              : 'Full Sniffer enabled',
         ),
         duration: const Duration(seconds: 2),
       ),
@@ -263,6 +329,26 @@ class _BrowserScreenState extends State<BrowserScreen> {
         duration: const Duration(seconds: 2),
       ),
     );
+  }
+
+  Future<void> _copyCurrentUrl() async {
+    final text = _urlController.text.trim().isNotEmpty
+        ? _urlController.text.trim()
+        : _activeTab.url;
+    if (text.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('URL copied'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+  }
+
+  void _clearUrlBar() {
+    _urlController.clear();
+    _urlFocusNode.requestFocus();
   }
 
   Future<void> _updateNavButtons(_BrowserTab tab) async {
@@ -288,8 +374,8 @@ class _BrowserScreenState extends State<BrowserScreen> {
     }
     if (userAgent != null && userAgent.isNotEmpty) {
       headers.putIfAbsent('User-Agent', () => userAgent);
-    } else if (_isDesktopMode) {
-      headers.putIfAbsent('User-Agent', () => _desktopUserAgent);
+    } else {
+      headers.putIfAbsent('User-Agent', () => _activeUserAgent);
     }
     final effectivePageUrl =
         (pageUrl != null && pageUrl.isNotEmpty) ? pageUrl : tab.url;
@@ -383,6 +469,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
     if (url.isEmpty || DetectedMedia.isAdOrNoiseUrl(url)) return;
 
     final mimeType = data['mimeType'] as String?;
+    final manifestBody = data['manifestBody'] as String?;
     final contentLength =
         data['contentLength'] is int ? data['contentLength'] as int : null;
     final needsProbe = data['needsProbe'] == true;
@@ -448,6 +535,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
           pageUrl: pageUrl,
           mimeType: mimeType,
           contentLength: contentLength,
+          manifestBody: manifestBody,
           detectedAt: DateTime.now(),
           headers: headers,
         ),
@@ -627,9 +715,16 @@ class _BrowserScreenState extends State<BrowserScreen> {
     return true;
   }
 
-  Future<void> _onDownloadPressed(DetectedMedia media) async {
+  Future<void> _onDownloadPressed(
+    DetectedMedia media, {
+    VoidCallback? onSheetStateChanged,
+  }) async {
     if (_isInspectingManifest) return;
-    setState(() => _isInspectingManifest = true);
+    setState(() {
+      _isInspectingManifest = true;
+      _inspectingMediaUrl = media.url;
+    });
+    onSheetStateChanged?.call();
 
     try {
       final tab = _activeTab;
@@ -645,6 +740,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
         final parsed = await widget.downloadService.inspectHls(
           enriched.url,
           enriched.headers,
+          cachedBody: enriched.manifestBody,
         );
 
         if (parsed != null && parsed.isMaster && parsed.variants.isNotEmpty) {
@@ -678,17 +774,21 @@ class _BrowserScreenState extends State<BrowserScreen> {
         final parsed = await widget.downloadService.inspectDash(
           enriched.url,
           enriched.headers,
+          cachedBody: enriched.manifestBody,
         );
 
         if (parsed != null && parsed.isDrmProtected) {
           if (!mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                'This video is DRM-protected (Widevine/FairPlay) and cannot be downloaded.',
+          ScaffoldMessenger.of(context)
+            ..clearSnackBars()
+            ..showSnackBar(
+              const SnackBar(
+                behavior: SnackBarBehavior.floating,
+                content: Text(
+                  'This video is DRM-protected (Widevine/FairPlay) and cannot be downloaded.',
+                ),
               ),
-            ),
-          );
+            );
           return;
         }
 
@@ -719,18 +819,42 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
       if (!mounted) return;
       Navigator.of(context).maybePop();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Downloading: ${enriched.displayTitle}'),
-          action: SnackBarAction(
-            label: 'View',
-            onPressed: widget.onOpenDownloads,
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          SnackBar(
+            behavior: SnackBarBehavior.floating,
+            duration: const Duration(seconds: 3),
+            content: Row(
+              children: [
+                Icon(
+                  Icons.downloading,
+                  color: Theme.of(context).colorScheme.onInverseSurface,
+                  size: 18,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Download started: ${enriched.displayTitle}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+            action: SnackBarAction(
+              label: 'View',
+              onPressed: widget.onOpenDownloads,
+            ),
           ),
-        ),
-      );
+        );
     } finally {
       if (mounted) {
-        setState(() => _isInspectingManifest = false);
+        setState(() {
+          _isInspectingManifest = false;
+          _inspectingMediaUrl = null;
+        });
+        onSheetStateChanged?.call();
       }
     }
   }
@@ -1306,134 +1430,187 @@ class _BrowserScreenState extends State<BrowserScreen> {
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (context) {
-        return DraggableScrollableSheet(
-          expand: false,
-          initialChildSize: 0.55,
-          minChildSize: 0.35,
-          maxChildSize: 0.85,
-          builder: (context, scrollController) {
-            final detected = tab.detectedMedia;
-            if (detected.isEmpty) {
-              return Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Text(
-                        'No videos detected in this tab yet.\nPlay the video first or tap Rescan Page.',
-                        textAlign: TextAlign.center,
-                      ),
-                      const SizedBox(height: 16),
-                      OutlinedButton.icon(
-                        onPressed: () async {
-                          await _triggerManualRescan(tab);
-                          if (context.mounted) {
-                            Navigator.of(context).pop();
-                          }
-                        },
-                        icon: const Icon(Icons.radar),
-                        label: const Text('Rescan Page'),
-                      ),
-                    ],
-                  ),
-                ),
-              );
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (sheetCtx, setSheetState) {
+            void refreshSheet() {
+              if (sheetCtx.mounted) {
+                setSheetState(() {});
+              }
             }
 
-            return Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 4,
-                  ),
-                  child: Row(
-                    children: [
-                      Text(
-                        'Detected Videos (${detected.length})',
-                        style: Theme.of(context).textTheme.titleMedium,
+            return DraggableScrollableSheet(
+              expand: false,
+              initialChildSize: 0.55,
+              minChildSize: 0.35,
+              maxChildSize: 0.85,
+              builder: (_, scrollController) {
+                final detected = tab.detectedMedia;
+                if (detected.isEmpty) {
+                  return Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text(
+                            'No videos detected in this tab yet.\nPlay the video first or tap Rescan Page.',
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 16),
+                          OutlinedButton.icon(
+                            onPressed: () async {
+                              await _triggerManualRescan(tab);
+                              if (sheetCtx.mounted) {
+                                Navigator.of(sheetCtx).pop();
+                              }
+                            },
+                            icon: const Icon(Icons.radar),
+                            label: const Text('Rescan Page'),
+                          ),
+                        ],
                       ),
-                      const Spacer(),
-                      TextButton.icon(
-                        onPressed: () => _triggerManualRescan(tab),
-                        icon: const Icon(Icons.refresh, size: 18),
-                        label: const Text('Scan'),
+                    ),
+                  );
+                }
+
+                return Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 4,
                       ),
-                      TextButton(
-                        onPressed: () {
-                          setState(tab.clearDetectedMedia);
-                          Navigator.of(context).pop();
-                        },
-                        child: const Text('Clear'),
+                      child: Row(
+                        children: [
+                          Text(
+                            'Detected Videos (${detected.length})',
+                            style: Theme.of(sheetCtx).textTheme.titleMedium,
+                          ),
+                          const Spacer(),
+                          TextButton.icon(
+                            onPressed: _isInspectingManifest
+                                ? null
+                                : () async {
+                                    await _triggerManualRescan(tab);
+                                    refreshSheet();
+                                  },
+                            icon: const Icon(Icons.refresh, size: 18),
+                            label: const Text('Scan'),
+                          ),
+                          TextButton(
+                            onPressed: _isInspectingManifest
+                                ? null
+                                : () {
+                                    setState(tab.clearDetectedMedia);
+                                    Navigator.of(sheetCtx).pop();
+                                  },
+                            child: const Text('Clear'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (_isInspectingManifest) ...[
+                      const LinearProgressIndicator(minHeight: 2),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 6,
+                        ),
+                        child: Row(
+                          children: [
+                            const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              'Fetching stream info...',
+                              style: Theme.of(sheetCtx).textTheme.bodySmall,
+                            ),
+                          ],
+                        ),
                       ),
                     ],
-                  ),
-                ),
-                if (_isInspectingManifest)
-                  const LinearProgressIndicator(minHeight: 2),
-                const Divider(height: 1),
-                Expanded(
-                  child: ListView.separated(
-                    controller: scrollController,
-                    itemCount: detected.length,
-                    separatorBuilder: (_, __) => const Divider(height: 1),
-                    itemBuilder: (context, index) {
-                      final media = detected[index];
-                      final sizeText = media.formattedSize;
-                      final subtitleMeta = [
-                        media.source,
-                        if (sizeText != null) sizeText,
-                        media.url,
-                      ].join(' • ');
+                    const Divider(height: 1),
+                    Expanded(
+                      child: ListView.separated(
+                        controller: scrollController,
+                        itemCount: detected.length,
+                        separatorBuilder: (_, __) => const Divider(height: 1),
+                        itemBuilder: (_, index) {
+                          final media = detected[index];
+                          final isLoadingThis = _isInspectingManifest &&
+                              _inspectingMediaUrl == media.url;
+                          final sizeText = media.formattedSize;
+                          final subtitleMeta = [
+                            media.source,
+                            if (sizeText != null) sizeText,
+                            media.url,
+                          ].join(' • ');
 
-                      return ListTile(
-                        leading: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Theme.of(context)
-                                .colorScheme
-                                .primaryContainer,
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text(
-                            media.formatLabel,
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 12,
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .onPrimaryContainer,
+                          return ListTile(
+                            leading: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Theme.of(sheetCtx)
+                                    .colorScheme
+                                    .primaryContainer,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                media.formatLabel,
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 12,
+                                  color: Theme.of(sheetCtx)
+                                      .colorScheme
+                                      .onPrimaryContainer,
+                                ),
+                              ),
                             ),
-                          ),
-                        ),
-                        title: Text(
-                          media.displayTitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(
-                          subtitleMeta,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                        trailing: FilledButton.icon(
-                          onPressed: _isInspectingManifest
-                              ? null
-                              : () => _onDownloadPressed(media),
-                          icon: const Icon(Icons.download, size: 18),
-                          label: const Text('Download'),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
+                            title: Text(
+                              media.displayTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: Text(
+                              subtitleMeta,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            trailing: FilledButton.icon(
+                              onPressed: _isInspectingManifest
+                                  ? null
+                                  : () => _onDownloadPressed(
+                                        media,
+                                        onSheetStateChanged: refreshSheet,
+                                      ),
+                              icon: isLoadingThis
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(Icons.download, size: 18),
+                              label: Text(
+                                isLoadingThis ? 'Loading...' : 'Download',
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                );
+              },
             );
           },
         );
@@ -1459,8 +1636,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
         allowsInlineMediaPlayback: true,
         allowsAirPlayForMediaPlayback: true,
         allowsPictureInPictureMediaPlayback: true,
-        contentBlockers: _buildContentBlockers(),
-        userAgent: _isDesktopMode ? _desktopUserAgent : '',
+        sharedCookiesEnabled: true,
+        limitsNavigationsToAppBoundDomains: false,
+        contentBlockers: _adBlockerEnabled
+            ? _buildContentBlockers()
+            : <ContentBlocker>[],
+        userAgent: _activeUserAgent,
         preferredContentMode: _isDesktopMode
             ? UserPreferredContentMode.DESKTOP
             : UserPreferredContentMode.MOBILE,
@@ -1542,6 +1723,11 @@ class _BrowserScreenState extends State<BrowserScreen> {
                 children: [
                   IconButton(
                     icon: const Icon(Icons.arrow_back_ios_new, size: 18),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 32,
+                      minHeight: 36,
+                    ),
                     visualDensity: VisualDensity.compact,
                     onPressed: tab.canGoBack
                         ? () => tab.controller?.goBack()
@@ -1549,6 +1735,11 @@ class _BrowserScreenState extends State<BrowserScreen> {
                   ),
                   IconButton(
                     icon: const Icon(Icons.arrow_forward_ios, size: 18),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 32,
+                      minHeight: 36,
+                    ),
                     visualDensity: VisualDensity.compact,
                     onPressed: tab.canGoForward
                         ? () => tab.controller?.goForward()
@@ -1556,12 +1747,17 @@ class _BrowserScreenState extends State<BrowserScreen> {
                   ),
                   Expanded(
                     child: ListenableBuilder(
-                      listenable: widget.bookmarkService,
+                      listenable: Listenable.merge([
+                        widget.bookmarkService,
+                        _urlController,
+                      ]),
                       builder: (context, _) {
                         final isSaved =
                             widget.bookmarkService.isBookmarked(tab.url);
+                        final hasText = _urlController.text.isNotEmpty;
                         return TextField(
                           controller: _urlController,
+                          focusNode: _urlFocusNode,
                           keyboardType: TextInputType.url,
                           textInputAction: TextInputAction.go,
                           onSubmitted: _navigateActiveTab,
@@ -1574,16 +1770,54 @@ class _BrowserScreenState extends State<BrowserScreen> {
                               4,
                               8,
                             ),
-                            suffixIcon: IconButton(
-                              icon: Icon(
-                                isSaved ? Icons.star : Icons.star_border,
-                                size: 20,
-                                color: isSaved ? Colors.amber : null,
-                              ),
-                              tooltip: isSaved
-                                  ? 'Remove Bookmark'
-                                  : 'Add Bookmark',
-                              onPressed: _toggleCurrentBookmark,
+                            suffixIconConstraints: const BoxConstraints(
+                              minHeight: 32,
+                              minWidth: 28,
+                            ),
+                            suffixIcon: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (hasText)
+                                  IconButton(
+                                    icon: const Icon(Icons.close, size: 17),
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(
+                                      minWidth: 28,
+                                      minHeight: 32,
+                                    ),
+                                    tooltip: 'Clear URL',
+                                    onPressed: _clearUrlBar,
+                                  ),
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.copy_outlined,
+                                    size: 17,
+                                  ),
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints(
+                                    minWidth: 28,
+                                    minHeight: 32,
+                                  ),
+                                  tooltip: 'Copy URL',
+                                  onPressed: _copyCurrentUrl,
+                                ),
+                                IconButton(
+                                  icon: Icon(
+                                    isSaved ? Icons.star : Icons.star_border,
+                                    size: 18,
+                                    color: isSaved ? Colors.amber : null,
+                                  ),
+                                  padding: const EdgeInsets.only(right: 4),
+                                  constraints: const BoxConstraints(
+                                    minWidth: 30,
+                                    minHeight: 32,
+                                  ),
+                                  tooltip: isSaved
+                                      ? 'Remove Bookmark'
+                                      : 'Add Bookmark',
+                                  onPressed: _toggleCurrentBookmark,
+                                ),
+                              ],
                             ),
                             border: OutlineInputBorder(
                               borderRadius: BorderRadius.circular(24),
@@ -1622,12 +1856,18 @@ class _BrowserScreenState extends State<BrowserScreen> {
                     onSelected: (value) async {
                       if (value == 'new_tab') {
                         _openNewTab(_homeUrl, switchToTab: true);
+                      } else if (value == 'copy_url') {
+                        await _copyCurrentUrl();
                       } else if (value == 'bookmarks') {
                         _showBookmarksSheet();
                       } else if (value == 'history') {
                         _showHistorySheet();
                       } else if (value == 'desktop') {
                         await _toggleDesktopMode();
+                      } else if (value == 'adblocker') {
+                        await _toggleAdBlocker();
+                      } else if (value == 'safe_sniffer') {
+                        await _toggleSafeSnifferMode();
                       } else if (value == 'reload') {
                         await tab.controller?.reload();
                       }
@@ -1640,6 +1880,16 @@ class _BrowserScreenState extends State<BrowserScreen> {
                             Icon(Icons.add_box_outlined, size: 20),
                             SizedBox(width: 10),
                             Text('New Tab'),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuItem(
+                        value: 'copy_url',
+                        child: Row(
+                          children: [
+                            Icon(Icons.copy_outlined, size: 20),
+                            SizedBox(width: 10),
+                            Text('Copy URL'),
                           ],
                         ),
                       ),
@@ -1676,6 +1926,44 @@ class _BrowserScreenState extends State<BrowserScreen> {
                             const SizedBox(width: 10),
                             Text(
                               _isDesktopMode ? 'Mobile Mode' : 'Desktop Mode',
+                            ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'adblocker',
+                        child: Row(
+                          children: [
+                            Icon(
+                              _adBlockerEnabled
+                                  ? Icons.shield
+                                  : Icons.shield_outlined,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 10),
+                            Text(
+                              _adBlockerEnabled
+                                  ? 'Ad-Blocker: ON'
+                                  : 'Ad-Blocker: OFF',
+                            ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'safe_sniffer',
+                        child: Row(
+                          children: [
+                            Icon(
+                              _safeSnifferMode
+                                  ? Icons.verified_user
+                                  : Icons.radar,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 10),
+                            Text(
+                              _safeSnifferMode
+                                  ? 'Safe Sniffer: ON'
+                                  : 'Safe Sniffer: OFF',
                             ),
                           ],
                         ),

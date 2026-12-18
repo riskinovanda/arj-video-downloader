@@ -174,21 +174,190 @@ class DownloadService extends ChangeNotifier {
     return cleaned.length > 60 ? cleaned.substring(0, 60) : cleaned;
   }
 
+  String _summarizeHeaders(Map<String, String> headers) {
+    final safe = <String, String>{};
+    headers.forEach((k, v) {
+      final lower = k.toLowerCase();
+      if (lower == 'cookie' || lower == 'authorization') {
+        safe[k] = '<present: ${v.length} chars>';
+      } else {
+        safe[k] = v;
+      }
+    });
+    return safe.toString();
+  }
+
+  String _snippet(String text, {int maxLen = 300}) {
+    final cleaned = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (cleaned.length <= maxLen) return cleaned;
+    return '${cleaned.substring(0, maxLen)}...';
+  }
+
+  String _formatDioError(DioException e) {
+    final status = e.response?.statusCode;
+    final statusMsg = e.response?.statusMessage ?? '';
+    final url = e.requestOptions.uri.toString();
+    return 'DioException(type=${e.type.name}, status=$status $statusMsg, url=$url, msg=${e.message})';
+  }
+
+  Future<({String body, Map<String, String> headers})> _fetchTextWithFallback(
+    String url,
+    Map<String, String> baseHeaders, {
+    CancelToken? cancelToken,
+    StringBuffer? traceLog,
+  }) async {
+    final candidates = _buildHeaderCandidates(baseHeaders, url);
+    Object? lastError;
+
+    for (var i = 0; i < candidates.length; i++) {
+      final candidateHeaders = candidates[i];
+      if (cancelToken?.isCancelled ?? false) {
+        throw DioException.requestCancelled(
+          requestOptions: RequestOptions(path: url),
+          reason: 'Cancelled by user',
+        );
+      }
+      traceLog?.writeln(
+        'Fetch[$i] GET $url | headers=${_summarizeHeaders(candidateHeaders)}',
+      );
+      try {
+        final response = await _dio.get<List<int>>(
+          url,
+          cancelToken: cancelToken,
+          options: Options(
+            headers: candidateHeaders,
+            responseType: ResponseType.bytes,
+          ),
+        );
+        final rawBytes = response.data;
+        final ct = response.headers.value('content-type') ?? '';
+        traceLog?.writeln(
+          'Fetch[$i] -> HTTP ${response.statusCode} | content-type=$ct | bytes=${rawBytes?.length ?? 0}',
+        );
+        if (rawBytes != null && rawBytes.isNotEmpty) {
+          final text = utf8.decode(rawBytes, allowMalformed: true);
+          if (text.trim().isNotEmpty) {
+            traceLog?.writeln('Fetch[$i] body preview: ${_snippet(text)}');
+            return (body: text, headers: candidateHeaders);
+          }
+        }
+        lastError = Exception('Server returned an empty playlist response.');
+      } on DioException catch (e) {
+        if (CancelToken.isCancel(e)) rethrow;
+        final status = e.response?.statusCode;
+        traceLog?.writeln('Fetch[$i] ERROR: ${_formatDioError(e)}');
+        if (status != null) {
+          lastError = Exception(
+            'HTTP $status (${e.response?.statusMessage ?? 'Request rejected'})',
+          );
+          if (status == 400 || status == 401 || status == 403 || status == 404) {
+            continue;
+          }
+          break;
+        }
+        lastError = Exception(e.message ?? 'Network error while fetching playlist.');
+        break;
+      } catch (e) {
+        traceLog?.writeln('Fetch[$i] EXCEPTION: $e');
+        lastError = e;
+        break;
+      }
+    }
+
+    throw lastError ?? Exception('Failed to fetch playlist.');
+  }
+
+  List<Map<String, String>> _buildHeaderCandidates(
+    Map<String, String> baseHeaders,
+    String targetUrl,
+  ) {
+    final primary = <String, String>{
+      'Accept': '*/*',
+      ...baseHeaders,
+    };
+
+    final candidates = <Map<String, String>>[primary];
+
+    // Variant 2: Origin-only Referer + drop Origin header (many embed CDNs reject Origin)
+    final referer = primary['Referer'] ?? primary['referer'];
+    final refUri = referer != null ? Uri.tryParse(referer) : null;
+    if (refUri != null &&
+        (refUri.scheme == 'http' || refUri.scheme == 'https') &&
+        refUri.hasAuthority) {
+      final originReferer = Map<String, String>.from(primary)
+        ..remove('Origin')
+        ..remove('origin')
+        ..remove('referer')
+        ..['Referer'] = '${refUri.origin}/';
+      candidates.add(originReferer);
+    }
+
+    // Variant 3: Drop both Referer and Origin (keep User-Agent & Cookie)
+    final noRef = Map<String, String>.from(primary)
+      ..remove('Referer')
+      ..remove('referer')
+      ..remove('Origin')
+      ..remove('origin');
+    candidates.add(noRef);
+
+    // Variant 4: Use target CDN's own origin as Referer
+    final targetUri = Uri.tryParse(targetUrl);
+    if (targetUri != null &&
+        (targetUri.scheme == 'http' || targetUri.scheme == 'https') &&
+        targetUri.hasAuthority) {
+      final selfRef = Map<String, String>.from(noRef)
+        ..['Referer'] = '${targetUri.origin}/';
+      candidates.add(selfRef);
+    }
+
+    return candidates;
+  }
+
+  /// Strips disguised image/junk headers (e.g. PNG/GIF/JPEG bytes) that some
+  /// obfuscated embed players prepend before valid 188-byte MPEG-TS packets.
+  static List<int> stripFakeSegmentHeader(List<int> bytes) {
+    if (bytes.length < 380) return bytes;
+    // Fast path: already starts with MPEG-TS sync byte 0x47
+    if (bytes[0] == 0x47) return bytes;
+    // Fast path: ISO BMFF / fMP4 box (ftyp / styp / moof / sidx / mdat)
+    if (bytes.length >= 8) {
+      final box = String.fromCharCodes(bytes.sublist(4, 8));
+      if (box == 'ftyp' ||
+          box == 'styp' ||
+          box == 'moof' ||
+          box == 'sidx' ||
+          box == 'mdat' ||
+          box == 'free') {
+        return bytes;
+      }
+    }
+
+    final maxScan = bytes.length - 377 < 2048 ? bytes.length - 377 : 2048;
+    for (var i = 1; i <= maxScan; i++) {
+      if (bytes[i] == 0x47 &&
+          bytes[i + 188] == 0x47 &&
+          bytes[i + 376] == 0x47) {
+        return bytes.sublist(i);
+      }
+    }
+    return bytes;
+  }
+
   Future<HlsParseResult?> inspectHls(
     String url,
-    Map<String, String> headers,
-  ) async {
+    Map<String, String> headers, {
+    String? cachedBody,
+  }) async {
+    if (cachedBody != null && cachedBody.trim().isNotEmpty) {
+      try {
+        return HlsParser.parse(cachedBody, url);
+      } catch (_) {
+        // Fall through to network fetch if cached body was incomplete
+      }
+    }
     try {
-      final response = await _dio.get<String>(
-        url,
-        options: Options(
-          headers: headers,
-          responseType: ResponseType.plain,
-        ),
-      );
-      final body = response.data;
-      if (body == null || body.isEmpty) return null;
-      return HlsParser.parse(body, url);
+      final fetched = await _fetchTextWithFallback(url, headers);
+      return HlsParser.parse(fetched.body, url);
     } catch (_) {
       return null;
     }
@@ -196,19 +365,19 @@ class DownloadService extends ChangeNotifier {
 
   Future<DashParseResult?> inspectDash(
     String url,
-    Map<String, String> headers,
-  ) async {
+    Map<String, String> headers, {
+    String? cachedBody,
+  }) async {
+    if (cachedBody != null && cachedBody.trim().isNotEmpty) {
+      try {
+        return DashParser.parse(cachedBody, url);
+      } catch (_) {
+        // Fall through to network fetch
+      }
+    }
     try {
-      final response = await _dio.get<String>(
-        url,
-        options: Options(
-          headers: headers,
-          responseType: ResponseType.plain,
-        ),
-      );
-      final body = response.data;
-      if (body == null || body.isEmpty) return null;
-      return DashParser.parse(body, url);
+      final fetched = await _fetchTextWithFallback(url, headers);
+      return DashParser.parse(fetched.body, url);
     } catch (_) {
       return null;
     }
@@ -287,22 +456,32 @@ class DownloadService extends ChangeNotifier {
     final targetUrl = spec.overrideUrl ?? media.url;
 
     if (media.format == MediaFormat.hls) {
+      final cachedManifest =
+          (spec.overrideUrl == null || spec.overrideUrl == media.url)
+              ? media.manifestBody
+              : null;
       unawaited(
         _downloadHls(
           id: id,
           title: title,
           playlistUrl: targetUrl,
           separateAudioUrl: spec.separateAudioUrl,
+          cachedManifestBody: cachedManifest,
           headers: media.headers,
           cancelToken: cancelToken,
         ),
       );
     } else if (media.format == MediaFormat.dash) {
+      final cachedManifest =
+          (spec.overrideUrl == null || spec.overrideUrl == media.url)
+              ? media.manifestBody
+              : null;
       unawaited(
         _downloadDash(
           id: id,
           title: title,
           manifestUrl: targetUrl,
+          cachedManifestBody: cachedManifest,
           headers: media.headers,
           selectedVideo: spec.dashVideo,
           selectedAudio: spec.dashAudio,
@@ -332,6 +511,13 @@ class DownloadService extends ChangeNotifier {
     required CancelToken cancelToken,
   }) async {
     Directory? workDir;
+    final trace = StringBuffer()
+      ..writeln('=== ARJ Video Downloader Error Log ===')
+      ..writeln('Time: ${DateTime.now().toIso8601String()}')
+      ..writeln('Type: Progressive (${format.name})')
+      ..writeln('Title: $title')
+      ..writeln('URL: $url')
+      ..writeln('Headers: ${_summarizeHeaders(headers)}');
     try {
       _updateItem(
         id,
@@ -410,6 +596,7 @@ class DownloadService extends ChangeNotifier {
       _retrySpecs.remove(id);
       await _persistCompleted();
     } on DioException catch (e) {
+      trace.writeln('FINAL ERROR: ${_formatDioError(e)}');
       if (CancelToken.isCancel(e)) {
         _updateItem(
           id,
@@ -421,15 +608,21 @@ class DownloadService extends ChangeNotifier {
           (old) => old.copyWith(
             status: DownloadStatus.failed,
             errorMessage: e.message ?? 'Failed to download video.',
+            errorLog: trace.toString(),
           ),
         );
       }
     } catch (e) {
+      trace.writeln('FINAL EXCEPTION: $e');
       _updateItem(
         id,
         (old) => old.copyWith(
           status: DownloadStatus.failed,
-          errorMessage: e.toString().replaceFirst('Exception: ', ''),
+          errorMessage: e
+              .toString()
+              .replaceFirst('Exception: ', '')
+              .replaceFirst('FormatException: ', ''),
+          errorLog: trace.toString(),
         ),
       );
     } finally {
@@ -498,6 +691,8 @@ class DownloadService extends ChangeNotifier {
     required Map<String, String> headers,
     required CancelToken cancelToken,
     required void Function(int completedDelta, int bytesDelta) onSegmentDone,
+    bool stripFakeTsHeaders = false,
+    StringBuffer? traceLog,
   }) async {
     final keyCache = <String, Uint8List>{};
     var nextTaskCursor = 0;
@@ -505,6 +700,7 @@ class DownloadService extends ChangeNotifier {
 
     Future<List<int>> fetchWithRetry(_SegmentFetchTask task) async {
       Object? lastErr;
+      final headerFallbacks = _buildHeaderCandidates(headers, task.url);
       for (var attempt = 1; attempt <= _maxSegmentRetries; attempt++) {
         if (cancelToken.isCancelled) {
           throw DioException.requestCancelled(
@@ -513,7 +709,11 @@ class DownloadService extends ChangeNotifier {
           );
         }
         try {
-          final reqHeaders = <String, String>{...headers};
+          final activeHeaders = headerFallbacks[
+              (attempt - 1) < headerFallbacks.length
+                  ? (attempt - 1)
+                  : headerFallbacks.length - 1];
+          final reqHeaders = <String, String>{...activeHeaders};
           if (task.rangeHeader != null && task.rangeHeader!.isNotEmpty) {
             reqHeaders['Range'] = task.rangeHeader!;
           }
@@ -529,10 +729,11 @@ class DownloadService extends ChangeNotifier {
           if (data == null || data.isEmpty) {
             throw Exception('Empty segment: ${task.url}');
           }
+          List<int> processed = data;
           if (task.key != null && task.key!.isAes128) {
             final keyBytes = await _fetchAesKey(
               task.key!.uri!,
-              headers,
+              activeHeaders,
               keyCache,
               cancelToken,
             );
@@ -540,17 +741,26 @@ class DownloadService extends ChangeNotifier {
               task.key!.ivHex,
               task.sequenceNumber,
             );
-            return _decryptAes128Segment(
+            processed = _decryptAes128Segment(
               encryptedBytes: data,
               keyBytes: keyBytes,
               ivBytes: ivBytes,
             );
           }
-          return data;
+          if (stripFakeTsHeaders) {
+            processed = stripFakeSegmentHeader(processed);
+          }
+          return processed;
         } on DioException catch (e) {
           if (CancelToken.isCancel(e)) rethrow;
+          traceLog?.writeln(
+            'Segment[$prefix#${task.index}] attempt=$attempt ERROR: ${_formatDioError(e)}',
+          );
           lastErr = e;
         } catch (e) {
+          traceLog?.writeln(
+            'Segment[$prefix#${task.index}] attempt=$attempt EXCEPTION: $e',
+          );
           lastErr = e;
         }
 
@@ -656,37 +866,82 @@ class DownloadService extends ChangeNotifier {
     required String title,
     required String playlistUrl,
     String? separateAudioUrl,
+    String? cachedManifestBody,
     required Map<String, String> headers,
     required CancelToken cancelToken,
   }) async {
     Directory? workDir;
+    final trace = StringBuffer()
+      ..writeln('=== ARJ Video Downloader Error Log ===')
+      ..writeln('Time: ${DateTime.now().toIso8601String()}')
+      ..writeln('Type: HLS')
+      ..writeln('Title: $title')
+      ..writeln('Playlist URL: $playlistUrl')
+      ..writeln('Separate Audio URL: ${separateAudioUrl ?? 'none'}')
+      ..writeln('Cached Manifest Body: ${cachedManifestBody != null ? '${cachedManifestBody.length} chars' : 'none'}')
+      ..writeln('Initial Headers: ${_summarizeHeaders(headers)}');
     try {
       _updateItem(
         id,
         (old) => old.copyWith(status: DownloadStatus.downloading),
       );
 
-      final parsed = await inspectHls(playlistUrl, headers);
-      if (parsed == null) {
-        throw Exception('Failed to parse HLS playlist (.m3u8).');
+      var effectiveHeaders = Map<String, String>.from(headers);
+      HlsParseResult parsed;
+      if (cachedManifestBody != null && cachedManifestBody.trim().isNotEmpty) {
+        try {
+          parsed = HlsParser.parse(cachedManifestBody, playlistUrl);
+          trace.writeln('Parsed cached manifest body successfully (isMaster=${parsed.isMaster})');
+        } catch (e) {
+          trace.writeln('Cached manifest parse failed ($e), falling back to network fetch');
+          final fetched = await _fetchTextWithFallback(
+            playlistUrl,
+            effectiveHeaders,
+            cancelToken: cancelToken,
+            traceLog: trace,
+          );
+          effectiveHeaders = fetched.headers;
+          parsed = HlsParser.parse(fetched.body, playlistUrl);
+        }
+      } else {
+        final fetched = await _fetchTextWithFallback(
+          playlistUrl,
+          effectiveHeaders,
+          cancelToken: cancelToken,
+          traceLog: trace,
+        );
+        effectiveHeaders = fetched.headers;
+        parsed = HlsParser.parse(fetched.body, playlistUrl);
       }
 
       HlsMediaPlaylist? videoPlaylist = parsed.mediaPlaylist;
       var effectiveAudioUrl = separateAudioUrl;
 
       if (parsed.isMaster) {
+        trace.writeln('Master playlist variants=${parsed.variants.length}, audioTracks=${parsed.audioTracks.length}');
         if (parsed.variants.isEmpty) {
           throw Exception('Master HLS playlist has no video streams.');
         }
         final bestVariant = parsed.variants.first;
         effectiveAudioUrl ??= bestVariant.audioUrl;
-        final nested = await inspectHls(bestVariant.url, headers);
-        videoPlaylist = nested?.mediaPlaylist;
+        trace.writeln('Selected variant: ${bestVariant.label} -> ${bestVariant.url}');
+        final nestedFetched = await _fetchTextWithFallback(
+          bestVariant.url,
+          effectiveHeaders,
+          cancelToken: cancelToken,
+          traceLog: trace,
+        );
+        effectiveHeaders = nestedFetched.headers;
+        videoPlaylist =
+            HlsParser.parse(nestedFetched.body, bestVariant.url).mediaPlaylist;
       }
 
       if (videoPlaylist == null || videoPlaylist.segments.isEmpty) {
         throw Exception('No video segments found in HLS playlist.');
       }
+      trace.writeln(
+        'Media playlist: segments=${videoPlaylist.segments.length}, init=${videoPlaylist.initSegmentUrl != null}, encrypted=${videoPlaylist.isEncrypted}, drm=${videoPlaylist.isDrmProtected}',
+      );
       if (videoPlaylist.isDrmProtected) {
         throw Exception(
           'This video is DRM-protected (FairPlay/Widevine) and cannot be downloaded.',
@@ -701,13 +956,25 @@ class DownloadService extends ChangeNotifier {
       // Inspect optional separate audio playlist
       HlsMediaPlaylist? audioPlaylist;
       if (effectiveAudioUrl != null && effectiveAudioUrl.isNotEmpty) {
-        final audioParsed = await inspectHls(effectiveAudioUrl, headers);
-        final candidate = audioParsed?.mediaPlaylist;
-        if (candidate != null &&
-            candidate.segments.isNotEmpty &&
-            !candidate.isDrmProtected &&
-            !candidate.hasUnsupportedEncryption) {
-          audioPlaylist = candidate;
+        try {
+          final audioFetched = await _fetchTextWithFallback(
+            effectiveAudioUrl,
+            effectiveHeaders,
+            cancelToken: cancelToken,
+            traceLog: trace,
+          );
+          final candidate =
+              HlsParser.parse(audioFetched.body, effectiveAudioUrl)
+                  .mediaPlaylist;
+          if (candidate != null &&
+              candidate.segments.isNotEmpty &&
+              !candidate.isDrmProtected &&
+              !candidate.hasUnsupportedEncryption) {
+            audioPlaylist = candidate;
+            trace.writeln('Audio playlist segments=${candidate.segments.length}');
+          }
+        } catch (e) {
+          trace.writeln('Optional audio playlist fetch failed: $e');
         }
       }
 
@@ -749,9 +1016,11 @@ class DownloadService extends ChangeNotifier {
         workDir: workDir,
         prefix: 'v',
         outputFilePath: tempVideoPath,
-        headers: headers,
+        headers: effectiveHeaders,
         cancelToken: cancelToken,
         onSegmentDone: reportProgress,
+        stripFakeTsHeaders: !videoIsFmp4,
+        traceLog: trace,
       );
 
       String? tempAudioPath;
@@ -768,9 +1037,11 @@ class DownloadService extends ChangeNotifier {
           workDir: workDir,
           prefix: 'a',
           outputFilePath: tempAudioPath,
-          headers: headers,
+          headers: effectiveHeaders,
           cancelToken: cancelToken,
           onSegmentDone: reportProgress,
+          stripFakeTsHeaders: !audioIsFmp4,
+          traceLog: trace,
         );
       }
 
@@ -808,6 +1079,7 @@ class DownloadService extends ChangeNotifier {
       if (muxOk) {
         finalPath = finalMp4Path;
       } else {
+        trace.writeln('Muxer fallback used: ${_muxer.lastErrorLog ?? 'unknown'}');
         // Fallback: preserve raw assembled file rather than losing the download
         final fallbackExt = videoIsFmp4 ? 'mp4' : 'ts';
         finalPath = p.join(videosDir.path, '$baseName.$fallbackExt');
@@ -832,6 +1104,7 @@ class DownloadService extends ChangeNotifier {
       _retrySpecs.remove(id);
       await _persistCompleted();
     } on DioException catch (e) {
+      trace.writeln('FINAL ERROR: ${_formatDioError(e)}');
       if (CancelToken.isCancel(e)) {
         _updateItem(
           id,
@@ -843,15 +1116,24 @@ class DownloadService extends ChangeNotifier {
           (old) => old.copyWith(
             status: DownloadStatus.failed,
             errorMessage: e.message ?? 'Failed to download HLS segments.',
+            errorLog: trace.toString(),
           ),
         );
       }
     } catch (e) {
+      trace.writeln('FINAL EXCEPTION: $e');
+      if (_muxer.lastErrorLog != null) {
+        trace.writeln('MUXER: ${_muxer.lastErrorLog}');
+      }
       _updateItem(
         id,
         (old) => old.copyWith(
           status: DownloadStatus.failed,
-          errorMessage: e.toString().replaceFirst('Exception: ', ''),
+          errorMessage: e
+              .toString()
+              .replaceFirst('Exception: ', '')
+              .replaceFirst('FormatException: ', ''),
+          errorLog: trace.toString(),
         ),
       );
     } finally {
@@ -877,26 +1159,60 @@ class DownloadService extends ChangeNotifier {
     required String id,
     required String title,
     required String manifestUrl,
+    String? cachedManifestBody,
     required Map<String, String> headers,
     DashRepresentation? selectedVideo,
     DashRepresentation? selectedAudio,
     required CancelToken cancelToken,
   }) async {
     Directory? workDir;
+    final trace = StringBuffer()
+      ..writeln('=== ARJ Video Downloader Error Log ===')
+      ..writeln('Time: ${DateTime.now().toIso8601String()}')
+      ..writeln('Type: MPEG-DASH')
+      ..writeln('Title: $title')
+      ..writeln('Manifest URL: $manifestUrl')
+      ..writeln('Cached Manifest Body: ${cachedManifestBody != null ? '${cachedManifestBody.length} chars' : 'none'}')
+      ..writeln('Initial Headers: ${_summarizeHeaders(headers)}');
     try {
       _updateItem(
         id,
         (old) => old.copyWith(status: DownloadStatus.downloading),
       );
 
+      var effectiveHeaders = Map<String, String>.from(headers);
       var videoRep = selectedVideo;
       var audioRep = selectedAudio;
 
       if (videoRep == null) {
-        final parsed = await inspectDash(manifestUrl, headers);
-        if (parsed == null) {
-          throw Exception('Failed to parse MPEG-DASH manifest (.mpd).');
+        DashParseResult parsed;
+        if (cachedManifestBody != null &&
+            cachedManifestBody.trim().isNotEmpty) {
+          try {
+            parsed = DashParser.parse(cachedManifestBody, manifestUrl);
+            trace.writeln('Parsed cached DASH manifest');
+          } catch (e) {
+            trace.writeln('Cached DASH parse failed ($e), fetching via network');
+            final fetched = await _fetchTextWithFallback(
+              manifestUrl,
+              effectiveHeaders,
+              cancelToken: cancelToken,
+              traceLog: trace,
+            );
+            effectiveHeaders = fetched.headers;
+            parsed = DashParser.parse(fetched.body, manifestUrl);
+          }
+        } else {
+          final fetched = await _fetchTextWithFallback(
+            manifestUrl,
+            effectiveHeaders,
+            cancelToken: cancelToken,
+            traceLog: trace,
+          );
+          effectiveHeaders = fetched.headers;
+          parsed = DashParser.parse(fetched.body, manifestUrl);
         }
+
         if (parsed.isDrmProtected) {
           throw Exception(
             'This DASH video is DRM-protected (Widevine/PlayReady/FairPlay) and cannot be downloaded.',
@@ -908,6 +1224,10 @@ class DownloadService extends ChangeNotifier {
         videoRep = parsed.videoRepresentations.first;
         audioRep ??= parsed.bestAudio;
       }
+
+      trace.writeln(
+        'Selected DASH video=${videoRep.label} (${videoRep.segmentUrls.length} segs), audio=${audioRep?.label ?? 'none'}',
+      );
 
       final videoTasks = _buildDashTasks(videoRep);
       final audioTasks =
@@ -944,9 +1264,10 @@ class DownloadService extends ChangeNotifier {
         workDir: workDir,
         prefix: 'dv',
         outputFilePath: tempVideoPath,
-        headers: headers,
+        headers: effectiveHeaders,
         cancelToken: cancelToken,
         onSegmentDone: reportProgress,
+        traceLog: trace,
       );
 
       String? tempAudioPath;
@@ -958,9 +1279,10 @@ class DownloadService extends ChangeNotifier {
           workDir: workDir,
           prefix: 'da',
           outputFilePath: tempAudioPath,
-          headers: headers,
+          headers: effectiveHeaders,
           cancelToken: cancelToken,
           onSegmentDone: reportProgress,
+          traceLog: trace,
         );
       }
 
@@ -1018,6 +1340,7 @@ class DownloadService extends ChangeNotifier {
       _retrySpecs.remove(id);
       await _persistCompleted();
     } on DioException catch (e) {
+      trace.writeln('FINAL ERROR: ${_formatDioError(e)}');
       if (CancelToken.isCancel(e)) {
         _updateItem(
           id,
@@ -1029,15 +1352,24 @@ class DownloadService extends ChangeNotifier {
           (old) => old.copyWith(
             status: DownloadStatus.failed,
             errorMessage: e.message ?? 'Failed to download MPEG-DASH segments.',
+            errorLog: trace.toString(),
           ),
         );
       }
     } catch (e) {
+      trace.writeln('FINAL EXCEPTION: $e');
+      if (_muxer.lastErrorLog != null) {
+        trace.writeln('MUXER: ${_muxer.lastErrorLog}');
+      }
       _updateItem(
         id,
         (old) => old.copyWith(
           status: DownloadStatus.failed,
-          errorMessage: e.toString().replaceFirst('Exception: ', ''),
+          errorMessage: e
+              .toString()
+              .replaceFirst('Exception: ', '')
+              .replaceFirst('FormatException: ', ''),
+          errorLog: trace.toString(),
         ),
       );
     } finally {

@@ -18,17 +18,35 @@ class MediaSnifferScript {
   static const String rescanCall =
       'if (window.__arjRescanMedia) { window.__arjRescanMedia(); }';
 
-  static const String source = r'''
+  static String buildSource({bool safeMode = false}) {
+    return 'window.__arjSafeSnifferMode = ${safeMode ? 'true' : 'false'};\n$_coreSource';
+  }
+
+  static String get source => buildSource(safeMode: false);
+
+  static const String _coreSource = r'''
 (function() {
   if (window.__arjMediaSnifferInstalled) return;
   window.__arjMediaSnifferInstalled = true;
 
+  var safeMode = !!window.__arjSafeSnifferMode;
   var reportedMap = {};
   var MEDIA_URL_REGEX = /\.(m3u8|mpd|mp4|m4v|webm|mov)(\?|#|$)/i;
   var IGNORE_URL_REGEX = /\.(ts|m4s|m4a|cmfv|cmfa|jpg|jpeg|png|gif|webp|svg|ico|css|js|woff|woff2|ttf|otf|vtt|srt)(\?|#|$)/i;
   var MEDIA_MIME_REGEX = /(video\/|application\/vnd\.apple\.mpegurl|application\/x-mpegurl|audio\/mpegurl|application\/dash\+xml)/i;
-  var SKIP_PEEK_MIME_REGEX = /(image\/|font\/|text\/css|text\/html|javascript|video\/|audio\/)/i;
+  var SKIP_PEEK_MIME_REGEX = /(image\/|font\/|text\/css|text\/html|text\/event-stream|javascript|video\/|audio\/)/i;
   var FORWARD_HEADER_REGEX = /^(authorization|referer|origin|cookie|x-.*)$/i;
+
+  function maskAsNative(fn, name) {
+    try {
+      Object.defineProperty(fn, 'toString', {
+        value: function() { return 'function ' + name + '() { [native code] }'; },
+        configurable: true,
+        writable: true
+      });
+    } catch (e) {}
+    return fn;
+  }
 
   function resolveUrl(rawUrl) {
     if (!rawUrl || typeof rawUrl !== 'string') return null;
@@ -104,7 +122,7 @@ class MediaSnifferScript {
 
   function detectMimeFromManifestText(text) {
     if (!text || typeof text !== 'string') return '';
-    var sample = text.slice(0, 512).trim();
+    var sample = text.replace(/^\uFEFF/, '').slice(0, 512).trim();
     if (sample.indexOf('#EXTM3U') === 0) {
       return 'application/vnd.apple.mpegurl';
     }
@@ -114,15 +132,23 @@ class MediaSnifferScript {
     return '';
   }
 
-  function reportMedia(rawUrl, source, mimeType, contentLength, customHeaders, forceProbe) {
+  function isManifestUrlOrMime(url, mimeType) {
+    if (url && /\.(m3u8|mpd)(\?|#|$)/i.test(url)) return true;
+    if (mimeType && /(mpegurl|vnd\.apple\.mpegurl|dash\+xml)/i.test(mimeType)) return true;
+    return false;
+  }
+
+  function reportMedia(rawUrl, source, mimeType, contentLength, customHeaders, forceProbe, manifestBody) {
     var url = resolveUrl(rawUrl);
     if (!url) return;
-    if (!isCandidateMedia(url, mimeType, forceProbe)) return;
+    var hasBody = typeof manifestBody === 'string' && manifestBody.length > 0 && manifestBody.length <= 524288;
+    if (!hasBody && !isCandidateMedia(url, mimeType, forceProbe)) return;
 
     var prev = reportedMap[url];
     var hasNewInfo = !prev ||
       (!prev.mimeType && mimeType) ||
       (!prev.contentLength && contentLength) ||
+      (hasBody && !prev.hasBody) ||
       (customHeaders && Object.keys(customHeaders).length > 0 && !prev.hasHeaders);
 
     if (!hasNewInfo) return;
@@ -130,6 +156,7 @@ class MediaSnifferScript {
     reportedMap[url] = {
       mimeType: mimeType || (prev && prev.mimeType) || '',
       contentLength: contentLength || (prev && prev.contentLength) || null,
+      hasBody: !!(prev && prev.hasBody) || hasBody,
       hasHeaders: !!(prev && prev.hasHeaders) || !!(customHeaders && Object.keys(customHeaders).length > 0)
     };
 
@@ -140,6 +167,7 @@ class MediaSnifferScript {
           source: source || 'unknown',
           mimeType: mimeType || '',
           contentLength: contentLength || null,
+          manifestBody: hasBody ? manifestBody : null,
           pageTitle: document.title || '',
           pageUrl: window.location.href || '',
           origin: (window.location && window.location.origin && window.location.origin !== 'null') ? window.location.origin : '',
@@ -151,10 +179,10 @@ class MediaSnifferScript {
     } catch (e) {}
   }
 
-  // Layer 1: Hook window.fetch (URL + headers + response Content-Type + manifest text sniff)
-  if (typeof window.fetch === 'function') {
+  // Layer 1: Hook window.fetch (skipped in Safe Mode for zero-interference)
+  if (!safeMode && typeof window.fetch === 'function') {
     var origFetch = window.fetch;
-    window.fetch = function(input, init) {
+    window.fetch = maskAsNative(function(input, init) {
       var reqUrl = '';
       var reqHeaders = {};
       try {
@@ -172,70 +200,83 @@ class MediaSnifferScript {
           }
         }
         if (reqUrl) {
-          reportMedia(reqUrl, 'fetch', '', null, reqHeaders, false);
+          reportMedia(reqUrl, 'fetch', '', null, reqHeaders, false, null);
         }
       } catch (e) {}
 
       return origFetch.apply(this, arguments).then(function(response) {
         try {
           var resUrl = (response && response.url) || reqUrl;
+          var resType = (response && response.type) || '';
+          var canClone = !!(
+            response &&
+            response.ok &&
+            resType !== 'opaque' &&
+            resType !== 'opaqueredirect' &&
+            typeof response.clone === 'function'
+          );
           var ct = (response && response.headers) ? (response.headers.get('content-type') || '') : '';
           var cl = (response && response.headers)
             ? parseTotalLength(response.headers.get('content-length'), response.headers.get('content-range'))
             : null;
+          var isManifest = isManifestUrlOrMime(resUrl, ct);
 
-          if (ct && MEDIA_MIME_REGEX.test(ct)) {
-            reportMedia(resUrl, 'fetch', ct, cl, reqHeaders, false);
+          if (isManifest && canClone && (cl === null || cl < 524288)) {
+            response.clone().text().then(function(bodyText) {
+              var sniffed = detectMimeFromManifestText(bodyText) || ct;
+              reportMedia(resUrl, 'fetch-manifest', sniffed, cl, reqHeaders, false, bodyText);
+            }).catch(function() {
+              reportMedia(resUrl, 'fetch', ct, cl, reqHeaders, false, null);
+            });
+          } else if (ct && MEDIA_MIME_REGEX.test(ct)) {
+            reportMedia(resUrl, 'fetch', ct, cl, reqHeaders, false, null);
           } else if (MEDIA_URL_REGEX.test(resUrl)) {
-            reportMedia(resUrl, 'fetch', ct, cl, reqHeaders, false);
+            reportMedia(resUrl, 'fetch', ct, cl, reqHeaders, false, null);
           } else if (
-            response &&
-            response.ok &&
-            typeof response.clone === 'function' &&
-            !IGNORE_URL_REGEX.test(resUrl) &&
+            canClone &&
             !SKIP_PEEK_MIME_REGEX.test(ct) &&
             (cl === null || cl < 524288)
           ) {
-            // Peek small non-media-extension responses for #EXTM3U or <MPD manifests
+            // Peek small responses (even with disguised/missing extensions) for #EXTM3U or <MPD
             response.clone().text().then(function(bodyText) {
               var sniffedMime = detectMimeFromManifestText(bodyText);
               if (sniffedMime) {
-                reportMedia(resUrl, 'fetch-manifest', sniffedMime, null, reqHeaders, false);
+                reportMedia(resUrl, 'fetch-manifest', sniffedMime, null, reqHeaders, false, bodyText);
               }
             }).catch(function() {});
           }
         } catch (e) {}
         return response;
       });
-    };
+    }, 'fetch');
   }
 
-  // Layer 2: Hook XMLHttpRequest (open + setRequestHeader + send + manifest text sniff)
-  if (typeof XMLHttpRequest !== 'undefined') {
+  // Layer 2: Hook XMLHttpRequest (skipped in Safe Mode for zero-interference)
+  if (!safeMode && typeof XMLHttpRequest !== 'undefined') {
     var origOpen = XMLHttpRequest.prototype.open;
     var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
     var origSend = XMLHttpRequest.prototype.send;
 
-    XMLHttpRequest.prototype.open = function(method, url) {
+    XMLHttpRequest.prototype.open = maskAsNative(function(method, url) {
       this.__arjUrl = url;
       this.__arjHeaders = {};
       return origOpen.apply(this, arguments);
-    };
+    }, 'open');
 
-    XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+    XMLHttpRequest.prototype.setRequestHeader = maskAsNative(function(name, value) {
       try {
         if (this.__arjHeaders && FORWARD_HEADER_REGEX.test(name)) {
           this.__arjHeaders[name] = String(value);
         }
       } catch (e) {}
       return origSetHeader.apply(this, arguments);
-    };
+    }, 'setRequestHeader');
 
-    XMLHttpRequest.prototype.send = function() {
+    XMLHttpRequest.prototype.send = maskAsNative(function() {
       var xhr = this;
       try {
         if (xhr.__arjUrl) {
-          reportMedia(xhr.__arjUrl, 'xhr', '', null, xhr.__arjHeaders || {}, false);
+          reportMedia(xhr.__arjUrl, 'xhr', '', null, xhr.__arjHeaders || {}, false, null);
         }
       } catch (e) {}
 
@@ -248,32 +289,40 @@ class MediaSnifferScript {
               xhr.getResponseHeader('content-length'),
               xhr.getResponseHeader('content-range')
             );
-            if (ct && MEDIA_MIME_REGEX.test(ct)) {
-              reportMedia(finalUrl, 'xhr', ct, cl, xhr.__arjHeaders || {}, false);
-            } else if (MEDIA_URL_REGEX.test(finalUrl)) {
-              reportMedia(finalUrl, 'xhr', ct, cl, xhr.__arjHeaders || {}, false);
-            } else if (
+            var textBody = null;
+            if (
               xhr.readyState === 4 &&
               (xhr.responseType === '' || xhr.responseType === 'text') &&
               xhr.responseText &&
               xhr.responseText.length > 0 &&
               xhr.responseText.length < 524288
             ) {
-              var sniffedMime = detectMimeFromManifestText(xhr.responseText);
+              textBody = xhr.responseText;
+            }
+
+            if (textBody) {
+              var sniffedMime = detectMimeFromManifestText(textBody);
               if (sniffedMime) {
-                reportMedia(finalUrl, 'xhr-manifest', sniffedMime, null, xhr.__arjHeaders || {}, false);
+                reportMedia(finalUrl, 'xhr-manifest', sniffedMime, cl, xhr.__arjHeaders || {}, false, textBody);
+                return;
               }
+            }
+
+            if (ct && MEDIA_MIME_REGEX.test(ct)) {
+              reportMedia(finalUrl, 'xhr', ct, cl, xhr.__arjHeaders || {}, false, null);
+            } else if (MEDIA_URL_REGEX.test(finalUrl)) {
+              reportMedia(finalUrl, 'xhr', ct, cl, xhr.__arjHeaders || {}, false, null);
             }
           } catch (e) {}
         }
       });
       return origSend.apply(this, arguments);
-    };
+    }, 'send');
   }
 
-  // Layer 3: Hook HTMLMediaElement.prototype.src & setAttribute for dynamic/extensionless URLs
+  // Layer 3: Hook HTMLMediaElement.prototype.src & setAttribute (skipped in Safe Mode)
   try {
-    if (typeof HTMLMediaElement !== 'undefined') {
+    if (!safeMode && typeof HTMLMediaElement !== 'undefined') {
       var srcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
       if (srcDesc && srcDesc.set && srcDesc.configurable) {
         Object.defineProperty(HTMLMediaElement.prototype, 'src', {

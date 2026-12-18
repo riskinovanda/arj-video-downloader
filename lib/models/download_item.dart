@@ -22,6 +22,7 @@ class DownloadItem {
   final int totalSegments;
   final String? filePath;
   final String? errorMessage;
+  final String? errorLog;
   final DateTime createdAt;
 
   const DownloadItem({
@@ -37,6 +38,7 @@ class DownloadItem {
     this.totalSegments = 0,
     this.filePath,
     this.errorMessage,
+    this.errorLog,
     required this.createdAt,
   });
 
@@ -55,6 +57,7 @@ class DownloadItem {
     int? totalSegments,
     String? filePath,
     String? errorMessage,
+    String? errorLog,
   }) {
     return DownloadItem(
       id: id,
@@ -69,6 +72,7 @@ class DownloadItem {
       totalSegments: totalSegments ?? this.totalSegments,
       filePath: filePath ?? this.filePath,
       errorMessage: errorMessage,
+      errorLog: errorLog ?? this.errorLog,
       createdAt: createdAt,
     );
   }
@@ -86,6 +90,7 @@ class DownloadItem {
         'totalSegments': totalSegments,
         'filePath': filePath,
         'errorMessage': errorMessage,
+        'errorLog': errorLog,
         'createdAt': createdAt.toIso8601String(),
       };
 
@@ -109,6 +114,7 @@ class DownloadItem {
       totalSegments: (json['totalSegments'] as num?)?.toInt() ?? 0,
       filePath: json['filePath'] as String?,
       errorMessage: json['errorMessage'] as String?,
+      errorLog: json['errorLog'] as String?,
       createdAt: DateTime.tryParse(json['createdAt'] as String? ?? '') ??
           DateTime.now(),
     );

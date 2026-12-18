@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/download_item.dart';
 import '../services/download_service.dart';
@@ -21,6 +22,73 @@ class DownloadsScreen extends StatelessWidget {
       unitIdx++;
     }
     return '${value.toStringAsFixed(1)} ${units[unitIdx]}';
+  }
+
+  String _buildFallbackLog(DownloadItem item) {
+    if (item.errorLog != null && item.errorLog!.trim().isNotEmpty) {
+      return item.errorLog!;
+    }
+    return [
+      '=== ARJ Video Downloader Error Log ===',
+      'Title: ${item.title}',
+      'Format: ${item.format.name}',
+      'URL: ${item.url}',
+      'Status: ${item.status.name}',
+      'Error: ${item.errorMessage ?? 'Unknown error'}',
+    ].join('\n');
+  }
+
+  Future<void> _copyErrorLog(BuildContext context, DownloadItem item) async {
+    final logText = _buildFallbackLog(item);
+    final messenger = ScaffoldMessenger.of(context);
+    await Clipboard.setData(ClipboardData(text: logText));
+    messenger
+      ..clearSnackBars()
+      ..showSnackBar(
+        const SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text('Error log copied to clipboard'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+  }
+
+  void _showErrorLogDialog(BuildContext context, DownloadItem item) {
+    final logText = _buildFallbackLog(item);
+    showDialog<void>(
+      context: context,
+      builder: (dialogCtx) {
+        return AlertDialog(
+          title: const Text('Error Log'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: SingleChildScrollView(
+              child: SelectableText(
+                logText,
+                style: const TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 11,
+                ),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(),
+              child: const Text('Close'),
+            ),
+            FilledButton.icon(
+              onPressed: () async {
+                Navigator.of(dialogCtx).pop();
+                await _copyErrorLog(context, item);
+              },
+              icon: const Icon(Icons.copy, size: 16),
+              label: const Text('Copy Log'),
+            ),
+          ],
+        );
+      },
+    );
   }
 
   @override
@@ -140,6 +208,34 @@ class DownloadsScreen extends StatelessWidget {
                               : Theme.of(context).textTheme.bodySmall?.color,
                         ),
                       ),
+                      if (item.status == DownloadStatus.failed) ...[
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            OutlinedButton.icon(
+                              onPressed: () => _copyErrorLog(context, item),
+                              icon: const Icon(Icons.copy, size: 16),
+                              label: const Text('Copy Error Log'),
+                              style: OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            TextButton.icon(
+                              onPressed: () =>
+                                  _showErrorLogDialog(context, item),
+                              icon: const Icon(
+                                Icons.article_outlined,
+                                size: 16,
+                              ),
+                              label: const Text('View Log'),
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ],
                   ),
                 ),

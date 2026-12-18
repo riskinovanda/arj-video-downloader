@@ -8,13 +8,31 @@ import 'package:ffmpeg_kit_flutter_new_min/return_code.dart';
 /// separate HLS/DASH video + audio tracks) into standard iOS/Photos-compatible
 /// `.mp4` files with `+faststart` moov atom positioning.
 class MediaMuxer {
+  String? lastErrorLog;
+
   Future<bool> _run(List<String> args, String outputPath) async {
     final session = await FFmpegKit.executeWithArguments(args);
     final returnCode = await session.getReturnCode();
-    if (!ReturnCode.isSuccess(returnCode)) return false;
+    if (ReturnCode.isSuccess(returnCode)) {
+      final outFile = File(outputPath);
+      if (outFile.existsSync() && outFile.lengthSync() > 0) {
+        lastErrorLog = null;
+        return true;
+      }
+    }
 
-    final outFile = File(outputPath);
-    return outFile.existsSync() && outFile.lengthSync() > 0;
+    try {
+      final logs = await session.getLogs();
+      final tail = logs
+          .map((l) => l.getMessage().trim())
+          .where((m) => m.isNotEmpty)
+          .toList();
+      final slice = tail.length > 12 ? tail.sublist(tail.length - 12) : tail;
+      lastErrorLog = 'FFmpeg exit=${returnCode?.getValue()}: ${slice.join(' | ')}';
+    } catch (_) {
+      lastErrorLog = 'FFmpeg exit=${returnCode?.getValue()}';
+    }
+    return false;
   }
 
   /// Remuxes a single container (e.g., concatenated `.ts` or fMP4) into `.mp4`.

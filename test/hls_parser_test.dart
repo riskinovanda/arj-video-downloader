@@ -102,4 +102,15 @@ seg1.ts
     final result = HlsParser.parse(media, 'https://example.com/drm/index.m3u8');
     expect(result.mediaPlaylist!.isDrmProtected, isTrue);
   });
+
+  test('strips UTF-8 BOM and rejects non-M3U8 HTML responses', () {
+    const bomMedia = '\uFEFF#EXTM3U\n#EXTINF:5.0,\nseg1.ts\n';
+    final parsed = HlsParser.parse(bomMedia, 'https://example.com/bom.m3u8');
+    expect(parsed.mediaPlaylist!.segments.length, 1);
+
+    expect(
+      () => HlsParser.parse('<html><body>403 Forbidden</body></html>', 'https://example.com/bad.m3u8'),
+      throwsFormatException,
+    );
+  });
 }

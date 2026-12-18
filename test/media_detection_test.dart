@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:arj_video_downloader/models/detected_media.dart';
+import 'package:arj_video_downloader/services/download_service.dart';
 import 'package:arj_video_downloader/services/media_probe_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -71,5 +72,54 @@ void main() {
     expect(merged.headers['Referer'], 'https://example.com/watch');
     expect(merged.headers['Authorization'], 'Bearer tok');
     expect(merged.formattedSize, '10.0 MB');
+  });
+
+  test('preserves iframe Referer/Origin and manifestBody over native parent event', () {
+    final iframeEvent = DetectedMedia(
+      url: 'https://cdn.embed2free.example/hls/master.m3u8',
+      format: MediaFormat.hls,
+      source: 'fetch-manifest',
+      pageTitle: 'Embed2free',
+      pageUrl: 'https://embed2free.example/e/abc',
+      manifestBody: '#EXTM3U\n#EXTINF:4.0,\nseg1.ts\n',
+      detectedAt: DateTime(2026, 1, 1),
+      headers: const {
+        'Referer': 'https://embed2free.example/e/abc',
+        'Origin': 'https://embed2free.example',
+      },
+    );
+
+    final nativeParentEvent = DetectedMedia(
+      url: 'https://cdn.embed2free.example/hls/master.m3u8',
+      format: MediaFormat.hls,
+      source: 'native-xmlhttprequest',
+      pageTitle: 'Parent Site',
+      pageUrl: 'https://parent-site.example/watch',
+      detectedAt: DateTime(2026, 1, 1),
+      headers: const {
+        'Referer': 'https://parent-site.example/watch',
+        'Origin': 'https://parent-site.example',
+      },
+    );
+
+    final merged = iframeEvent.merge(nativeParentEvent);
+    expect(merged.headers['Referer'], 'https://embed2free.example/e/abc');
+    expect(merged.headers['Origin'], 'https://embed2free.example');
+    expect(merged.manifestBody, contains('#EXTM3U'));
+  });
+
+  test('strips fake PNG header prepended before MPEG-TS sync packets', () {
+    // 8-byte fake PNG header followed by 3 valid 188-byte MPEG-TS packets
+    final fakePng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    final tsPackets = List<int>.filled(188 * 3, 0x00);
+    tsPackets[0] = 0x47;
+    tsPackets[188] = 0x47;
+    tsPackets[376] = 0x47;
+
+    final combined = [...fakePng, ...tsPackets];
+    final stripped = DownloadService.stripFakeSegmentHeader(combined);
+    expect(stripped.length, tsPackets.length);
+    expect(stripped[0], 0x47);
+    expect(stripped[188], 0x47);
   });
 }
