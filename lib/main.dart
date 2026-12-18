@@ -19,7 +19,10 @@ class ArjVideoDownloaderApp extends StatefulWidget {
   State<ArjVideoDownloaderApp> createState() => _ArjVideoDownloaderAppState();
 }
 
-class _ArjVideoDownloaderAppState extends State<ArjVideoDownloaderApp> {
+class _ArjVideoDownloaderAppState extends State<ArjVideoDownloaderApp>
+    with WidgetsBindingObserver {
+  final GlobalKey<BrowserScreenState> _browserKey =
+      GlobalKey<BrowserScreenState>();
   final DownloadService _downloadService = DownloadService();
   final BookmarkService _bookmarkService = BookmarkService();
   final HistoryService _historyService = HistoryService();
@@ -28,13 +31,22 @@ class _ArjVideoDownloaderAppState extends State<ArjVideoDownloaderApp> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _downloadService.init();
     _bookmarkService.init();
     _historyService.init();
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _downloadService.onAppResumed();
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _downloadService.dispose();
     _bookmarkService.dispose();
     _historyService.dispose();
@@ -63,12 +75,19 @@ class _ArjVideoDownloaderAppState extends State<ArjVideoDownloaderApp> {
           index: _selectedIndex,
           children: [
             BrowserScreen(
+              key: _browserKey,
               downloadService: _downloadService,
               bookmarkService: _bookmarkService,
               historyService: _historyService,
               onOpenDownloads: () => setState(() => _selectedIndex = 1),
             ),
-            DownloadsScreen(downloadService: _downloadService),
+            DownloadsScreen(
+              downloadService: _downloadService,
+              onOpenWebsite: (url) {
+                setState(() => _selectedIndex = 0);
+                _browserKey.currentState?.openUrlInNewTab(url);
+              },
+            ),
             LibraryScreen(downloadService: _downloadService),
           ],
         ),

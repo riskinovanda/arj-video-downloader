@@ -29,6 +29,8 @@ class _BrowserTab {
   double loadProgress = 0.0;
   bool canGoBack = false;
   bool canGoForward = false;
+  bool isClosed = false;
+  bool isClosing = false;
 
   _BrowserTab({
     required this.id,
@@ -71,10 +73,10 @@ class BrowserScreen extends StatefulWidget {
   });
 
   @override
-  State<BrowserScreen> createState() => _BrowserScreenState();
+  State<BrowserScreen> createState() => BrowserScreenState();
 }
 
-class _BrowserScreenState extends State<BrowserScreen> {
+class BrowserScreenState extends State<BrowserScreen> {
   static const String _homeUrl = 'https://www.google.com';
   static const String _mobileSafariUserAgent =
       'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
@@ -92,10 +94,17 @@ class _BrowserScreenState extends State<BrowserScreen> {
   bool _isDesktopMode = false;
   bool _adBlockerEnabled = true;
   bool _safeSnifferMode = false;
+  bool _blockExternalApps = true;
   bool _isInspectingManifest = false;
   String? _inspectingMediaUrl;
 
-  _BrowserTab get _activeTab => _tabs[_activeTabIndex];
+  static final RegExp _externalAppHostRegex = RegExp(
+    r'(^|\.)(apps\.apple\.com|itunes\.apple\.com|play\.google\.com|adjust\.com|onelink\.me|appsflyer\.com|app\.link|bnc\.lt|branch\.io|sng\.link|singular\.net|smart\.link|go\.link|shope\.ee|shopee\.co\.id|shopee\.com|tokopedia\.link|tokopedia\.com|lazada\.co\.id|lazada\.com|vt\.tiktok\.com|vm\.tiktok\.com|t\.me|wa\.me|invol\.co|invl\.io|clk\.omgt|go2cloud\.org|tracking\..*)$',
+    caseSensitive: false,
+  );
+
+  _BrowserTab get _activeTab =>
+      _tabs[_activeTabIndex.clamp(0, _tabs.length - 1)];
   String get _activeUserAgent =>
       _isDesktopMode ? _desktopSafariUserAgent : _mobileSafariUserAgent;
 
@@ -124,6 +133,10 @@ class _BrowserScreenState extends State<BrowserScreen> {
     );
   }
 
+  void openUrlInNewTab(String url) {
+    _openNewTab(url, switchToTab: true);
+  }
+
   void _openNewTab(
     String url, {
     bool switchToTab = true,
@@ -149,26 +162,141 @@ class _BrowserScreenState extends State<BrowserScreen> {
     FocusScope.of(context).unfocus();
   }
 
-  void _closeTab(int index) {
+  bool _isExternalAppUrl(Uri? uri) {
+    if (uri == null) return false;
+    final scheme = uri.scheme.toLowerCase();
+    // Block all custom app URL schemes (shopee://, lazada://, itms-apps://, tel:, tg://, etc.)
+    if (scheme.isNotEmpty &&
+        scheme != 'http' &&
+        scheme != 'https' &&
+        scheme != 'about' &&
+        scheme != 'blob') {
+      return true;
+    }
+    // Block known App Store, e-commerce, and mobile ad-attribution Universal Link hosts
+    if (_externalAppHostRegex.hasMatch(uri.host)) {
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> _closeTab(int index, {VoidCallback? onUpdated}) async {
     if (index < 0 || index >= _tabs.length) return;
+    final tab = _tabs[index];
+    if (tab.isClosing) return;
+
+    // Never destroy the last remaining WKWebView; reset it safely to home instead.
+    if (_tabs.length == 1) {
+      setState(() {
+        tab.clearDetectedMedia();
+        tab.url = _homeUrl;
+        tab.title = 'New Tab';
+        tab.loadProgress = 0.0;
+        _urlController.text = _homeUrl;
+      });
+      onUpdated?.call();
+      try {
+        await tab.controller?.stopLoading();
+        await tab.controller?.loadUrl(
+          urlRequest: URLRequest(url: WebUri(_homeUrl)),
+        );
+      } catch (_) {}
+      return;
+    }
+
+    tab.isClosing = true;
+    tab.isClosed = true;
+
+    // Switch away from the closing tab before tearing down its WKWebView
+    if (index == _activeTabIndex) {
+      final fallbackIdx = index > 0 ? index - 1 : 1;
+      setState(() {
+        _activeTabIndex = fallbackIdx;
+        _urlController.text = _tabs[fallbackIdx].url;
+      });
+    } else {
+      setState(() {});
+    }
+    onUpdated?.call();
+
+    // Gracefully stop media, JS handlers, and network loading before unmounting
+    final controller = tab.controller;
+    tab.controller = null;
+    if (controller != null) {
+      try {
+        controller.removeJavaScriptHandler(
+          handlerName: MediaSnifferScript.handlerName,
+        );
+        controller.removeJavaScriptHandler(
+          handlerName: MediaSnifferScript.linkLongPressHandlerName,
+        );
+      } catch (_) {}
+      try {
+        await controller.evaluateJavascript(
+          source:
+              "window.stop(); document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.removeAttribute('src');m.load();}catch(e){}});",
+        );
+      } catch (_) {}
+      try {
+        await controller.stopLoading();
+      } catch (_) {}
+      try {
+        await controller.loadUrl(
+          urlRequest: URLRequest(url: WebUri('about:blank')),
+        );
+      } catch (_) {}
+      // Allow iOS WKWebView a brief frame to release AVPlayer/KVO observers safely
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+    }
+
+    if (!mounted) return;
     setState(() {
-      if (_tabs.length == 1) {
-        final fresh = _createTab(url: _homeUrl);
-        _tabs
-          ..clear()
-          ..add(fresh);
-        _activeTabIndex = 0;
-        _urlController.text = fresh.url;
-      } else {
-        _tabs.removeAt(index);
-        if (_activeTabIndex >= _tabs.length) {
-          _activeTabIndex = _tabs.length - 1;
-        } else if (index < _activeTabIndex) {
-          _activeTabIndex--;
+      final currentIdx = _tabs.indexOf(tab);
+      if (currentIdx != -1) {
+        if (_tabs.length == 1) {
+          tab.isClosed = false;
+          tab.isClosing = false;
+          tab.clearDetectedMedia();
+          tab.url = _homeUrl;
+          tab.title = 'New Tab';
+          _activeTabIndex = 0;
+          _urlController.text = _homeUrl;
+        } else {
+          _tabs.removeAt(currentIdx);
+          if (_activeTabIndex >= _tabs.length) {
+            _activeTabIndex = _tabs.length - 1;
+          } else if (currentIdx < _activeTabIndex) {
+            _activeTabIndex--;
+          }
+          _urlController.text = _activeTab.url;
         }
-        _urlController.text = _activeTab.url;
       }
     });
+    onUpdated?.call();
+  }
+
+  Future<void> _closeOtherTabs({VoidCallback? onUpdated}) async {
+    if (_tabs.length <= 1) return;
+    final keepTab = _activeTab;
+    final others = _tabs.where((t) => t != keepTab && !t.isClosing).toList();
+    for (final tab in others) {
+      if (!mounted) return;
+      final idx = _tabs.indexOf(tab);
+      if (idx != -1 && _tabs.length > 1) {
+        await _closeTab(idx, onUpdated: onUpdated);
+      }
+    }
+  }
+
+  Future<void> _closeAllTabs({VoidCallback? onUpdated}) async {
+    final snapshot = List<_BrowserTab>.from(_tabs);
+    for (final tab in snapshot) {
+      if (!mounted) return;
+      final idx = _tabs.indexOf(tab);
+      if (idx != -1) {
+        await _closeTab(idx, onUpdated: onUpdated);
+      }
+    }
   }
 
   List<ContentBlocker> _buildContentBlockers() {
@@ -352,13 +480,16 @@ class _BrowserScreenState extends State<BrowserScreen> {
   }
 
   Future<void> _updateNavButtons(_BrowserTab tab) async {
-    final back = await tab.controller?.canGoBack() ?? false;
-    final forward = await tab.controller?.canGoForward() ?? false;
-    if (!mounted) return;
-    setState(() {
-      tab.canGoBack = back;
-      tab.canGoForward = forward;
-    });
+    if (tab.isClosed) return;
+    try {
+      final back = await tab.controller?.canGoBack() ?? false;
+      final forward = await tab.controller?.canGoForward() ?? false;
+      if (!mounted || tab.isClosed) return;
+      setState(() {
+        tab.canGoBack = back;
+        tab.canGoForward = forward;
+      });
+    } catch (_) {}
   }
 
   Map<String, String> _extractBaseHeaders({
@@ -443,7 +574,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
     final authHeaders =
         await _buildAuthHeadersForUrl(tab, url, pageUrl, baseHeaders);
     final probed = await tab.probeService.probe(url, headers: authHeaders);
-    if (probed == null || !mounted) return;
+    if (probed == null || !mounted || tab.isClosed) return;
 
     setState(() {
       tab.upsertDetectedMedia(
@@ -463,7 +594,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
   }
 
   void _handleMediaDetected(_BrowserTab tab, List<dynamic> args) {
-    if (args.isEmpty || args.first is! Map) return;
+    if (tab.isClosed || args.isEmpty || args.first is! Map) return;
     final data = Map<String, dynamic>.from(args.first as Map);
     final url = (data['url'] as String? ?? '').trim();
     if (url.isEmpty || DetectedMedia.isAdOrNoiseUrl(url)) return;
@@ -524,7 +655,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
       return;
     }
 
-    if (!mounted) return;
+    if (!mounted || tab.isClosed) return;
     setState(() {
       tab.upsertDetectedMedia(
         DetectedMedia(
@@ -544,6 +675,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
   }
 
   void _handleNativeResourceLoaded(_BrowserTab tab, LoadedResource resource) {
+    if (tab.isClosed) return;
     final url = resource.url?.toString().trim() ?? '';
     if (url.isEmpty || DetectedMedia.isAdOrNoiseUrl(url)) return;
 
@@ -701,8 +833,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
     InAppWebViewController controller,
     CreateWindowAction createWindowAction,
   ) async {
-    final targetUrl = createWindowAction.request.url?.toString() ?? '';
+    final rawUri = createWindowAction.request.url;
+    final targetUrl = rawUri?.toString() ?? '';
     if (targetUrl.isNotEmpty && DetectedMedia.isAdOrNoiseUrl(targetUrl)) {
+      return false;
+    }
+    if (_blockExternalApps && _isExternalAppUrl(rawUri)) {
       return false;
     }
 
@@ -713,6 +849,21 @@ class _BrowserScreenState extends State<BrowserScreen> {
       windowId: createWindowAction.windowId,
     );
     return true;
+  }
+
+  Future<NavigationActionPolicy> _handleShouldOverrideUrlLoading(
+    _BrowserTab tab,
+    NavigationAction navigationAction,
+  ) async {
+    if (tab.isClosed) return NavigationActionPolicy.CANCEL;
+    final uri = navigationAction.request.url;
+    if (uri == null) return NavigationActionPolicy.ALLOW;
+
+    if (_blockExternalApps && _isExternalAppUrl(uri)) {
+      return NavigationActionPolicy.CANCEL;
+    }
+
+    return NavigationActionPolicy.ALLOW;
   }
 
   Future<void> _onDownloadPressed(
@@ -898,9 +1049,12 @@ class _BrowserScreenState extends State<BrowserScreen> {
 
   Future<void> _triggerManualRescan([_BrowserTab? targetTab]) async {
     final tab = targetTab ?? _activeTab;
-    await tab.controller?.evaluateJavascript(
-      source: MediaSnifferScript.rescanCall,
-    );
+    if (tab.isClosed) return;
+    try {
+      await tab.controller?.evaluateJavascript(
+        source: MediaSnifferScript.rescanCall,
+      );
+    } catch (_) {}
   }
 
   void _showTabsSheet() {
@@ -938,6 +1092,57 @@ class _BrowserScreenState extends State<BrowserScreen> {
                             },
                             icon: const Icon(Icons.add, size: 18),
                             label: const Text('New Tab'),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                      child: Row(
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: _tabs.length > 1
+                                ? () => unawaited(
+                                      _closeOtherTabs(
+                                        onUpdated: () {
+                                          if (sheetCtx.mounted) {
+                                            setSheetState(() {});
+                                          }
+                                        },
+                                      ),
+                                    )
+                                : null,
+                            icon: const Icon(Icons.tab_unselected, size: 16),
+                            label: const Text('Close Other Tabs'),
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          TextButton.icon(
+                            onPressed: () => unawaited(
+                              _closeAllTabs(
+                                onUpdated: () {
+                                  if (sheetCtx.mounted) {
+                                    setSheetState(() {});
+                                  }
+                                },
+                              ),
+                            ),
+                            icon: Icon(
+                              Icons.clear_all,
+                              size: 16,
+                              color: Theme.of(sheetCtx).colorScheme.error,
+                            ),
+                            label: Text(
+                              'Close All Tabs',
+                              style: TextStyle(
+                                color: Theme.of(sheetCtx).colorScheme.error,
+                              ),
+                            ),
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
                           ),
                         ],
                       ),
@@ -990,12 +1195,28 @@ class _BrowserScreenState extends State<BrowserScreen> {
                               _switchToTab(index);
                             },
                             trailing: IconButton(
-                              icon: const Icon(Icons.close, size: 18),
+                              icon: tab.isClosing
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(Icons.close, size: 18),
                               tooltip: 'Close Tab',
-                              onPressed: () {
-                                _closeTab(index);
-                                setSheetState(() {});
-                              },
+                              onPressed: tab.isClosing
+                                  ? null
+                                  : () => unawaited(
+                                        _closeTab(
+                                          index,
+                                          onUpdated: () {
+                                            if (sheetCtx.mounted) {
+                                              setSheetState(() {});
+                                            }
+                                          },
+                                        ),
+                                      ),
                             ),
                           );
                         },
@@ -1629,6 +1850,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
       initialSettings: InAppWebViewSettings(
         javaScriptEnabled: true,
         useOnLoadResource: true,
+        useShouldOverrideUrlLoading: true,
         javaScriptCanOpenWindowsAutomatically: true,
         supportMultipleWindows: true,
         allowsLinkPreview: false,
@@ -1658,13 +1880,17 @@ class _BrowserScreenState extends State<BrowserScreen> {
         );
       },
       onLoadResource: (_, resource) => _handleNativeResourceLoaded(tab, resource),
+      shouldOverrideUrlLoading: (_, action) =>
+          _handleShouldOverrideUrlLoading(tab, action),
       onCreateWindow: _handleCreateWindow,
       onCloseWindow: (_) {
         final idx = _tabs.indexOf(tab);
-        if (idx != -1) _closeTab(idx);
+        if (idx != -1) unawaited(_closeTab(idx));
       },
       onLoadStart: (controller, url) {
+        if (!mounted || tab.isClosed) return;
         final newUrl = url?.toString() ?? '';
+        if (newUrl == 'about:blank') return;
         setState(() {
           if (newUrl.isNotEmpty) {
             final prevHost = Uri.tryParse(tab.url)?.host;
@@ -1682,25 +1908,33 @@ class _BrowserScreenState extends State<BrowserScreen> {
         _updateNavButtons(tab);
       },
       onTitleChanged: (controller, title) {
-        if (!mounted || title == null || title.trim().isEmpty) return;
+        if (!mounted || tab.isClosed || title == null || title.trim().isEmpty) {
+          return;
+        }
         setState(() {
           tab.title = title.trim();
         });
       },
       onLoadStop: (controller, url) async {
-        final title = await controller.getTitle() ?? '';
-        if (!mounted) return;
+        if (!mounted || tab.isClosed) return;
+        final stoppedUrl = url?.toString() ?? '';
+        if (stoppedUrl == 'about:blank') return;
+        String title = '';
+        try {
+          title = await controller.getTitle() ?? '';
+        } catch (_) {}
+        if (!mounted || tab.isClosed) return;
         setState(() {
           if (title.isNotEmpty) tab.title = title;
           if (url != null) {
-            tab.url = url.toString();
+            tab.url = stoppedUrl;
             if (tab == _activeTab) {
               _urlController.text = tab.url;
             }
           }
         });
         await _updateNavButtons(tab);
-        if (tab.url.isNotEmpty) {
+        if (tab.url.isNotEmpty && !tab.isClosed) {
           unawaited(
             widget.historyService.recordVisit(
               url: tab.url,
@@ -1711,7 +1945,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
         await _triggerManualRescan(tab);
       },
       onProgressChanged: (controller, progress) {
-        if (!mounted) return;
+        if (!mounted || tab.isClosed) return;
         setState(() {
           tab.loadProgress = progress / 100.0;
         });
@@ -1877,6 +2111,20 @@ class _BrowserScreenState extends State<BrowserScreen> {
                         await _toggleDesktopMode();
                       } else if (value == 'adblocker') {
                         await _toggleAdBlocker();
+                      } else if (value == 'block_apps') {
+                        setState(() => _blockExternalApps = !_blockExternalApps);
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            behavior: SnackBarBehavior.floating,
+                            content: Text(
+                              _blockExternalApps
+                                  ? 'External app redirects blocked'
+                                  : 'External app redirects allowed',
+                            ),
+                            duration: const Duration(seconds: 2),
+                          ),
+                        );
                       } else if (value == 'safe_sniffer') {
                         await _toggleSafeSnifferMode();
                       } else if (value == 'reload') {
@@ -1961,6 +2209,25 @@ class _BrowserScreenState extends State<BrowserScreen> {
                         ),
                       ),
                       PopupMenuItem(
+                        value: 'block_apps',
+                        child: Row(
+                          children: [
+                            Icon(
+                              _blockExternalApps
+                                  ? Icons.app_blocking
+                                  : Icons.open_in_browser,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 10),
+                            Text(
+                              _blockExternalApps
+                                  ? 'Block App Jumps: ON'
+                                  : 'Block App Jumps: OFF',
+                            ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem(
                         value: 'safe_sniffer',
                         child: Row(
                           children: [
@@ -1998,7 +2265,7 @@ class _BrowserScreenState extends State<BrowserScreen> {
               LinearProgressIndicator(value: tab.loadProgress, minHeight: 2),
             Expanded(
               child: IndexedStack(
-                index: _activeTabIndex,
+                index: _activeTabIndex.clamp(0, _tabs.length - 1),
                 children: _tabs.map(_buildTabWebView).toList(),
               ),
             ),

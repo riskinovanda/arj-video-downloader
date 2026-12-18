@@ -3,6 +3,7 @@ import 'detected_media.dart';
 enum DownloadStatus {
   queued,
   downloading,
+  paused,
   muxing,
   completed,
   failed,
@@ -13,6 +14,7 @@ class DownloadItem {
   final String id;
   final String title;
   final String url;
+  final String? pageUrl;
   final MediaFormat format;
   final DownloadStatus status;
   final double progress;
@@ -29,6 +31,7 @@ class DownloadItem {
     required this.id,
     required this.title,
     required this.url,
+    this.pageUrl,
     required this.format,
     required this.status,
     this.progress = 0.0,
@@ -47,8 +50,12 @@ class DownloadItem {
       status == DownloadStatus.downloading ||
       status == DownloadStatus.muxing;
 
+  bool get canPause =>
+      status == DownloadStatus.queued || status == DownloadStatus.downloading;
+
   DownloadItem copyWith({
     String? title,
+    String? pageUrl,
     DownloadStatus? status,
     double? progress,
     int? receivedBytes,
@@ -63,6 +70,7 @@ class DownloadItem {
       id: id,
       title: title ?? this.title,
       url: url,
+      pageUrl: pageUrl ?? this.pageUrl,
       format: format,
       status: status ?? this.status,
       progress: progress ?? this.progress,
@@ -81,6 +89,7 @@ class DownloadItem {
         'id': id,
         'title': title,
         'url': url,
+        'pageUrl': pageUrl,
         'format': format.name,
         'status': status.name,
         'progress': progress,
@@ -99,6 +108,7 @@ class DownloadItem {
       id: json['id'] as String,
       title: json['title'] as String? ?? 'Video',
       url: json['url'] as String? ?? '',
+      pageUrl: json['pageUrl'] as String?,
       format: MediaFormat.values.firstWhere(
         (e) => e.name == json['format'],
         orElse: () => MediaFormat.mp4,

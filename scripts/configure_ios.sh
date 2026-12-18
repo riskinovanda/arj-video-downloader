@@ -49,6 +49,11 @@ fi
 /usr/libexec/PlistBuddy -c "Set :ITSAppUsesNonExemptEncryption false" "$PLIST" 2>/dev/null \
   || /usr/libexec/PlistBuddy -c "Add :ITSAppUsesNonExemptEncryption bool false" "$PLIST"
 
+# Enable official iOS Background Fetch mode for URLSession background downloads
+/usr/libexec/PlistBuddy -c "Delete :UIBackgroundModes" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST"
+/usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string fetch" "$PLIST"
+
 # 3. Ensure minimum iOS 15.0 in Podfile (required by ffmpeg_kit_flutter_new_min & modern plugins)
 if [ -f "$PODFILE" ]; then
   sed -i '' "s/# platform :ios, '[0-9.]*'/platform :ios, '15.0'/g" "$PODFILE"

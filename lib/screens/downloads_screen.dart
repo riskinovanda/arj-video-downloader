@@ -6,10 +6,12 @@ import '../services/download_service.dart';
 
 class DownloadsScreen extends StatelessWidget {
   final DownloadService downloadService;
+  final ValueChanged<String>? onOpenWebsite;
 
   const DownloadsScreen({
     super.key,
     required this.downloadService,
+    this.onOpenWebsite,
   });
 
   String _formatBytes(int bytes) {
@@ -33,6 +35,7 @@ class DownloadsScreen extends StatelessWidget {
       'Title: ${item.title}',
       'Format: ${item.format.name}',
       'URL: ${item.url}',
+      if (item.pageUrl != null) 'Website: ${item.pageUrl}',
       'Status: ${item.status.name}',
       'Error: ${item.errorMessage ?? 'Unknown error'}',
     ].join('\n');
@@ -134,7 +137,19 @@ class DownloadsScreen extends StatelessWidget {
                     subtitle =
                         '$percent% • ${_formatBytes(item.receivedBytes)} / ${_formatBytes(item.totalBytes)}';
                   } else {
-                    subtitle = 'Downloading... ${_formatBytes(item.receivedBytes)}';
+                    subtitle =
+                        'Downloading... ${_formatBytes(item.receivedBytes)}';
+                  }
+                  break;
+                case DownloadStatus.paused:
+                  if (item.totalSegments > 0) {
+                    subtitle =
+                        'Paused • $percent% (${item.completedSegments}/${item.totalSegments} segments)';
+                  } else if (item.totalBytes > 0) {
+                    subtitle =
+                        'Paused • $percent% (${_formatBytes(item.receivedBytes)} / ${_formatBytes(item.totalBytes)})';
+                  } else {
+                    subtitle = 'Paused • Tap Resume to continue';
                   }
                   break;
                 case DownloadStatus.muxing:
@@ -150,6 +165,10 @@ class DownloadsScreen extends StatelessWidget {
                   subtitle = 'Completed';
                   break;
               }
+
+              final canOpenSite = item.pageUrl != null &&
+                  item.pageUrl!.trim().isNotEmpty &&
+                  onOpenWebsite != null;
 
               return Card(
                 child: Padding(
@@ -167,6 +186,13 @@ class DownloadsScreen extends StatelessWidget {
                               style: Theme.of(context).textTheme.titleSmall,
                             ),
                           ),
+                          if (item.canPause)
+                            IconButton(
+                              icon: const Icon(Icons.pause),
+                              tooltip: 'Pause',
+                              onPressed: () =>
+                                  downloadService.pauseDownload(item.id),
+                            ),
                           if (item.isInProgress)
                             IconButton(
                               icon: const Icon(Icons.close),
@@ -177,10 +203,19 @@ class DownloadsScreen extends StatelessWidget {
                           else ...[
                             if (downloadService.canRetry(item.id))
                               IconButton(
-                                icon: const Icon(Icons.refresh),
-                                tooltip: 'Retry',
+                                icon: Icon(
+                                  (item.status == DownloadStatus.paused ||
+                                          item.completedSegments > 0)
+                                      ? Icons.play_arrow
+                                      : Icons.refresh,
+                                ),
+                                tooltip: (item.status ==
+                                            DownloadStatus.paused ||
+                                        item.completedSegments > 0)
+                                    ? 'Resume Download'
+                                    : 'Retry',
                                 onPressed: () =>
-                                    downloadService.retryDownload(item.id),
+                                    downloadService.resumeDownload(item.id),
                               ),
                             IconButton(
                               icon: const Icon(Icons.delete_outline),
@@ -192,7 +227,8 @@ class DownloadsScreen extends StatelessWidget {
                         ],
                       ),
                       const SizedBox(height: 6),
-                      if (item.isInProgress)
+                      if (item.isInProgress ||
+                          item.status == DownloadStatus.paused)
                         LinearProgressIndicator(
                           value: item.status == DownloadStatus.muxing
                               ? null
@@ -210,8 +246,19 @@ class DownloadsScreen extends StatelessWidget {
                       ),
                       if (item.status == DownloadStatus.failed) ...[
                         const SizedBox(height: 8),
-                        Row(
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
                           children: [
+                            if (canOpenSite)
+                              FilledButton.tonalIcon(
+                                onPressed: () => onOpenWebsite!(item.pageUrl!),
+                                icon: const Icon(Icons.public, size: 16),
+                                label: const Text('Go to Website'),
+                                style: FilledButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                ),
+                              ),
                             OutlinedButton.icon(
                               onPressed: () => _copyErrorLog(context, item),
                               icon: const Icon(Icons.copy, size: 16),
@@ -220,7 +267,6 @@ class DownloadsScreen extends StatelessWidget {
                                 visualDensity: VisualDensity.compact,
                               ),
                             ),
-                            const SizedBox(width: 8),
                             TextButton.icon(
                               onPressed: () =>
                                   _showErrorLogDialog(context, item),

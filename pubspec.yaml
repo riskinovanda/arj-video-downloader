@@ -22,6 +22,7 @@ dependencies:
   xml: ^6.5.0
   gal: ^2.3.0
   wakelock_plus: ^1.2.8
+  background_downloader: ^9.0.0
 
 dev_dependencies:
   flutter_test:
