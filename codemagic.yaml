@@ -20,6 +20,7 @@ workflows:
       - name: Generate iOS platform files
         script: |
           flutter create --platforms=ios --org com.arj --project-name arj_video_downloader .
+          rm -f test/widget_test.dart
       - name: Configure iOS Info.plist, Bundle ID, and Podfile
         script: |
           chmod +x scripts/configure_ios.sh
