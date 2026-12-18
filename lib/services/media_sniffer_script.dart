@@ -34,7 +34,7 @@ class MediaSnifferScript {
   var MEDIA_URL_REGEX = /\.(m3u8|mpd|mp4|m4v|webm|mov)(\?|#|$)/i;
   var IGNORE_URL_REGEX = /\.(ts|m4s|m4a|cmfv|cmfa|jpg|jpeg|png|gif|webp|svg|ico|css|js|woff|woff2|ttf|otf|vtt|srt)(\?|#|$)/i;
   var MEDIA_MIME_REGEX = /(video\/|application\/vnd\.apple\.mpegurl|application\/x-mpegurl|audio\/mpegurl|application\/dash\+xml)/i;
-  var SKIP_PEEK_MIME_REGEX = /(image\/|font\/|text\/css|text\/html|text\/event-stream|javascript|video\/|audio\/)/i;
+  var SKIP_PEEK_MIME_REGEX = /(image\/|font\/|text\/css|text\/html|text\/event-stream|application\/json|application\/ld\+json|javascript|video\/|audio\/)/i;
   var FORWARD_HEADER_REGEX = /^(authorization|referer|origin|cookie|x-.*)$/i;
 
   function maskAsNative(fn, name) {
@@ -405,24 +405,30 @@ class MediaSnifferScript {
     } catch (e) {}
   }
 
-  function scanRoot(root) {
+  function scanRoot(root, depth) {
     if (!root || !root.querySelectorAll) return;
+    depth = depth || 0;
+    if (depth > 4) return;
     try {
       var videos = root.querySelectorAll('video');
       for (var i = 0; i < videos.length; i++) {
         scanVideoElement(videos[i]);
       }
+      // Only check elements that can realistically host an open shadowRoot
+      // (custom elements contain '-' in tagName, or common player containers)
       var allEls = root.querySelectorAll('*');
-      for (var j = 0; j < allEls.length; j++) {
-        if (allEls[j].shadowRoot) {
-          scanRoot(allEls[j].shadowRoot);
+      var maxCheck = allEls.length < 600 ? allEls.length : 600;
+      for (var j = 0; j < maxCheck; j++) {
+        var el = allEls[j];
+        if (el.shadowRoot) {
+          scanRoot(el.shadowRoot, depth + 1);
         }
       }
     } catch (e) {}
   }
 
   function scanDocument() {
-    scanRoot(document);
+    scanRoot(document, 0);
     scanPerformanceEntries();
   }
 
@@ -443,24 +449,47 @@ class MediaSnifferScript {
   }
 
   if (typeof MutationObserver !== 'undefined') {
+    var pendingNodes = [];
+    var domScanTimer = null;
+
+    function flushPendingDomNodes() {
+      domScanTimer = null;
+      var batch = pendingNodes;
+      pendingNodes = [];
+      var limit = batch.length < 40 ? batch.length : 40;
+      for (var i = 0; i < limit; i++) {
+        var node = batch[i];
+        if (!node || node.nodeType !== 1) continue;
+        if (node.tagName === 'VIDEO') {
+          scanVideoElement(node);
+        } else {
+          if (node.shadowRoot) scanRoot(node.shadowRoot, 1);
+          if (node.querySelectorAll) {
+            var nested = node.querySelectorAll('video');
+            for (var k = 0; k < nested.length; k++) {
+              scanVideoElement(nested[k]);
+            }
+          }
+        }
+      }
+    }
+
     var domObserver = new MutationObserver(function(mutations) {
       for (var i = 0; i < mutations.length; i++) {
         var added = mutations[i].addedNodes;
         for (var j = 0; j < added.length; j++) {
           var node = added[j];
-          if (!node || node.nodeType !== 1) continue;
-          if (node.tagName === 'VIDEO') {
-            scanVideoElement(node);
-          } else {
-            if (node.shadowRoot) scanRoot(node.shadowRoot);
-            if (node.querySelectorAll) {
-              var nested = node.querySelectorAll('video');
-              for (var k = 0; k < nested.length; k++) {
-                scanVideoElement(nested[k]);
-              }
+          if (node && node.nodeType === 1) {
+            if (node.tagName === 'VIDEO') {
+              scanVideoElement(node);
+            } else if (pendingNodes.length < 40) {
+              pendingNodes.push(node);
             }
           }
         }
+      }
+      if (pendingNodes.length > 0 && !domScanTimer) {
+        domScanTimer = setTimeout(flushPendingDomNodes, 300);
       }
     });
 

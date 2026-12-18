@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:background_downloader/background_downloader.dart';
 import 'package:dio/dio.dart';
@@ -42,10 +43,6 @@ class _DownloadRequestSpec {
         'pageUrl': media.pageUrl,
         'mimeType': media.mimeType,
         'headers': media.headers,
-        'manifestBody': (media.manifestBody != null &&
-                media.manifestBody!.length <= 524288)
-            ? media.manifestBody
-            : null,
         'customTitle': customTitle,
         'overrideUrl': overrideUrl,
         'separateAudioUrl': separateAudioUrl,
@@ -98,6 +95,70 @@ class _BgTaskOutcome {
   });
 }
 
+class _StitchPartSpec {
+  final String partFilePath;
+  final Uint8List? keyBytes;
+  final List<int>? ivBytes;
+
+  const _StitchPartSpec({
+    required this.partFilePath,
+    this.keyBytes,
+    this.ivBytes,
+  });
+}
+
+/// Top-level isolate worker: decrypts AES-128 segments, strips fake image
+/// headers, stitches parts sequentially to disk with constant low RAM, and
+/// cleans up `.part` files — keeping the main Flutter UI thread at 60 FPS.
+int _stitchPartsWorker(
+  ({
+    List<_StitchPartSpec> parts,
+    String outputFilePath,
+    bool stripFakeTsHeaders,
+  }) args,
+) {
+  final outFile = File(args.outputFilePath);
+  final raf = outFile.openSync(mode: FileMode.write);
+  var totalBytes = 0;
+  try {
+    for (final part in args.parts) {
+      final f = File(part.partFilePath);
+      if (!f.existsSync()) continue;
+      List<int> bytes = f.readAsBytesSync();
+      if (bytes.isEmpty) {
+        f.deleteSync();
+        continue;
+      }
+      if (part.keyBytes != null && part.ivBytes != null) {
+        final key = enc.Key(part.keyBytes!);
+        final iv = enc.IV(Uint8List.fromList(part.ivBytes!));
+        final input = enc.Encrypted(Uint8List.fromList(bytes));
+        try {
+          final decrypter = enc.Encrypter(
+            enc.AES(key, mode: enc.AESMode.cbc, padding: 'PKCS7'),
+          );
+          bytes = decrypter.decryptBytes(input, iv: iv);
+        } catch (_) {
+          final rawDecrypter = enc.Encrypter(
+            enc.AES(key, mode: enc.AESMode.cbc, padding: null),
+          );
+          bytes = rawDecrypter.decryptBytes(input, iv: iv);
+        }
+      }
+      if (args.stripFakeTsHeaders) {
+        bytes = DownloadService.stripFakeSegmentHeader(bytes);
+      }
+      raf.writeFromSync(bytes);
+      totalBytes += bytes.length;
+      f.deleteSync();
+    }
+    raf.flushSync();
+  } finally {
+    raf.closeSync();
+  }
+  return totalBytes;
+}
+
 class _SegmentFetchTask {
   final int index;
   final String url;
@@ -120,6 +181,7 @@ class DownloadService extends ChangeNotifier {
   static const String _privateVaultDirName = 'ARJPrivateVault';
   static const String _workRootDirName = 'ARJWork';
   static const int _maxSegmentRetries = 3;
+  static const int _maxWindowedBgSegments = 30;
 
   final Dio _dio = Dio(
     BaseOptions(
@@ -135,6 +197,10 @@ class DownloadService extends ChangeNotifier {
   final Map<String, CancelToken> _cancelTokens = {};
   final Map<String, _DownloadRequestSpec> _retrySpecs = {};
   final Set<String> _pausedIds = {};
+
+  // Throttle high-frequency progress notifications to ~4 FPS to keep UI silky smooth
+  Timer? _notifyThrottleTimer;
+  bool _hasPendingNotify = false;
 
   // Native background_downloader (iOS URLSession / Android WorkManager) state
   bool _bgInitialized = false;
@@ -278,8 +344,23 @@ class DownloadService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _notifyThrottleTimer?.cancel();
     unawaited(_bgUpdatesSub?.cancel());
     super.dispose();
+  }
+
+  void _notifyListenersThrottled() {
+    if (_notifyThrottleTimer != null && _notifyThrottleTimer!.isActive) {
+      _hasPendingNotify = true;
+      return;
+    }
+    notifyListeners();
+    _notifyThrottleTimer = Timer(const Duration(milliseconds: 250), () {
+      if (_hasPendingNotify) {
+        _hasPendingNotify = false;
+        notifyListeners();
+      }
+    });
   }
 
   Future<void> _syncWakelock() async {
@@ -304,7 +385,14 @@ class DownloadService extends ChangeNotifier {
   Future<void> _persistActiveQueue() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final active = activeDownloads.map((e) => e.toJson()).toList();
+      final active = activeDownloads.map((e) {
+        final json = e.toJson();
+        final log = json['errorLog'] as String?;
+        if (log != null && log.length > 2000) {
+          json['errorLog'] = '${log.substring(0, 2000)}\n...[truncated]';
+        }
+        return json;
+      }).toList();
       final specs = <String, dynamic>{};
       for (final item in activeDownloads) {
         final spec = _retrySpecs[item.id];
@@ -317,6 +405,25 @@ class DownloadService extends ChangeNotifier {
         jsonEncode({'items': active, 'specs': specs}),
       );
     } catch (_) {}
+  }
+
+  Future<void> _saveCachedManifestFile(String id, String? body) async {
+    if (body == null || body.trim().isEmpty || body.length > 524288) return;
+    try {
+      final workDir = await _getPersistentWorkDir(id);
+      await File(p.join(workDir.path, 'manifest.txt')).writeAsString(body);
+    } catch (_) {}
+  }
+
+  Future<String?> _loadCachedManifestFile(String id) async {
+    try {
+      final supportDir = await getApplicationSupportDirectory();
+      final f = File(p.join(supportDir.path, _workRootDirName, id, 'manifest.txt'));
+      if (f.existsSync()) {
+        return await f.readAsString();
+      }
+    } catch (_) {}
+    return null;
   }
 
   Future<void> _persistAll() async {
@@ -671,6 +778,9 @@ class DownloadService extends ChangeNotifier {
 
     _items.insert(0, item);
     notifyListeners();
+    if (media.manifestBody != null && media.manifestBody!.isNotEmpty) {
+      unawaited(_saveCachedManifestFile(id, media.manifestBody));
+    }
     unawaited(_persistActiveQueue());
     unawaited(_syncWakelock());
 
@@ -881,6 +991,7 @@ class DownloadService extends ChangeNotifier {
               receivedBytes: received,
               totalBytes: total,
             ),
+            throttleNotify: true,
           );
         },
       );
@@ -1003,29 +1114,7 @@ class DownloadService extends ChangeNotifier {
     return keyBytes;
   }
 
-  /// Decrypts an AES-128-CBC HLS segment using PKCS7 padding (with unpadded fallback).
-  List<int> _decryptAes128Segment({
-    required List<int> encryptedBytes,
-    required Uint8List keyBytes,
-    required List<int> ivBytes,
-  }) {
-    final key = enc.Key(keyBytes);
-    final iv = enc.IV(Uint8List.fromList(ivBytes));
-    final input = enc.Encrypted(Uint8List.fromList(encryptedBytes));
-    try {
-      final decrypter = enc.Encrypter(
-        enc.AES(key, mode: enc.AESMode.cbc, padding: 'PKCS7'),
-      );
-      return decrypter.decryptBytes(input, iv: iv);
-    } catch (_) {
-      final rawDecrypter = enc.Encrypter(
-        enc.AES(key, mode: enc.AESMode.cbc, padding: null),
-      );
-      return rawDecrypter.decryptBytes(input, iv: iv);
-    }
-  }
-
-  /// Enqueues all pending segments directly into native iOS URLSession
+  /// Enqueues pending segments in a sliding window into native iOS URLSession
   /// (so transfers continue while minimized), skips already-checkpointed
   /// `.part` files on resume, tolerates rare 404/410 chunks, and stitches
   /// segments in strict order with optional AES-128 decryption & fake TS strip.
@@ -1161,10 +1250,24 @@ class DownloadService extends ChangeNotifier {
       }
     }
 
-    // Enqueue all pending segments directly into native URLSession so iOS
-    // continues transferring them seamlessly even while the app is minimized.
+    // Sliding window of up to [_maxWindowedBgSegments] concurrent native
+    // URLSession tasks: avoids IPC/SQLite flood on 700+ segment playlists
+    // while keeping plenty of work queued in iOS background transfers.
     if (pendingTasks.isNotEmpty) {
-      await Future.wait(pendingTasks.map(runSingleSegment));
+      var cursor = 0;
+      Future<void> windowWorker() async {
+        while (true) {
+          if (cancelToken.isCancelled || firstError != null) return;
+          final idx = cursor++;
+          if (idx >= pendingTasks.length) return;
+          await runSingleSegment(pendingTasks[idx]);
+        }
+      }
+
+      final workerCount = pendingTasks.length < _maxWindowedBgSegments
+          ? pendingTasks.length
+          : _maxWindowedBgSegments;
+      await Future.wait(List.generate(workerCount, (_) => windowWorker()));
     }
 
     if (cancelToken.isCancelled) {
@@ -1180,50 +1283,41 @@ class DownloadService extends ChangeNotifier {
       throw Exception('All video segments failed to download.');
     }
 
-    // Post-process (AES-128 decryption & fake TS header strip) and stitch in order
+    // Pre-fetch any unique AES-128 keys before handing CPU/IO stitching to background Isolate
     final keyCache = <String, Uint8List>{};
-    final outFile = File(outputFilePath);
-    final sink = outFile.openWrite();
-    var totalBytes = 0;
-    try {
-      for (final task in tasks) {
-        final partFile =
-            File(p.join(workDir.path, '${prefix}_${task.index}.part'));
-        if (!partFile.existsSync()) continue;
-        List<int> bytes = await partFile.readAsBytes();
-        if (bytes.isEmpty) {
-          await partFile.delete();
-          continue;
-        }
-        if (task.key != null && task.key!.isAes128) {
-          final keyBytes = await _fetchAesKey(
-            task.key!.uri!,
-            headers,
-            keyCache,
-            cancelToken,
-          );
-          final ivBytes = HlsParser.buildAes128Iv(
-            task.key!.ivHex,
-            task.sequenceNumber,
-          );
-          bytes = _decryptAes128Segment(
-            encryptedBytes: bytes,
-            keyBytes: keyBytes,
-            ivBytes: ivBytes,
-          );
-        }
-        if (stripFakeTsHeaders) {
-          bytes = stripFakeSegmentHeader(bytes);
-        }
-        sink.add(bytes);
-        totalBytes += bytes.length;
-        await partFile.delete();
+    final stitchSpecs = <_StitchPartSpec>[];
+    for (final task in tasks) {
+      final partPath = p.join(workDir.path, '${prefix}_${task.index}.part');
+      Uint8List? keyBytes;
+      List<int>? ivBytes;
+      if (task.key != null && task.key!.isAes128) {
+        keyBytes = await _fetchAesKey(
+          task.key!.uri!,
+          headers,
+          keyCache,
+          cancelToken,
+        );
+        ivBytes = HlsParser.buildAes128Iv(
+          task.key!.ivHex,
+          task.sequenceNumber,
+        );
       }
-      await sink.flush();
-    } finally {
-      await sink.close();
+      stitchSpecs.add(
+        _StitchPartSpec(
+          partFilePath: partPath,
+          keyBytes: keyBytes,
+          ivBytes: ivBytes,
+        ),
+      );
     }
-    return totalBytes;
+
+    return Isolate.run(
+      () => _stitchPartsWorker((
+        parts: stitchSpecs,
+        outputFilePath: outputFilePath,
+        stripFakeTsHeaders: stripFakeTsHeaders,
+      )),
+    );
   }
 
   List<_SegmentFetchTask> _buildHlsTasks(HlsMediaPlaylist playlist) {
@@ -1290,10 +1384,15 @@ class DownloadService extends ChangeNotifier {
       );
 
       var effectiveHeaders = Map<String, String>.from(headers);
+      final effectiveCachedBody =
+          (cachedManifestBody != null && cachedManifestBody.trim().isNotEmpty)
+              ? cachedManifestBody
+              : await _loadCachedManifestFile(id);
       HlsParseResult parsed;
-      if (cachedManifestBody != null && cachedManifestBody.trim().isNotEmpty) {
+      if (effectiveCachedBody != null &&
+          effectiveCachedBody.trim().isNotEmpty) {
         try {
-          parsed = HlsParser.parse(cachedManifestBody, playlistUrl);
+          parsed = HlsParser.parse(effectiveCachedBody, playlistUrl);
           trace.writeln(
             'Parsed cached manifest body successfully (isMaster=${parsed.isMaster})',
           );
@@ -1412,6 +1511,7 @@ class DownloadService extends ChangeNotifier {
             completedSegments: completedSegments,
             totalSegments: totalSegments,
           ),
+          throttleNotify: true,
         );
         if (completedSegments % 15 == 0 || completedSegments == totalSegments) {
           unawaited(_persistActiveQueue());
@@ -1620,11 +1720,15 @@ class DownloadService extends ChangeNotifier {
       var audioRep = selectedAudio;
 
       if (videoRep == null) {
+        final effectiveCachedBody =
+            (cachedManifestBody != null && cachedManifestBody.trim().isNotEmpty)
+                ? cachedManifestBody
+                : await _loadCachedManifestFile(id);
         DashParseResult parsed;
-        if (cachedManifestBody != null &&
-            cachedManifestBody.trim().isNotEmpty) {
+        if (effectiveCachedBody != null &&
+            effectiveCachedBody.trim().isNotEmpty) {
           try {
-            parsed = DashParser.parse(cachedManifestBody, manifestUrl);
+            parsed = DashParser.parse(effectiveCachedBody, manifestUrl);
             trace.writeln('Parsed cached DASH manifest');
           } catch (e) {
             trace.writeln('Cached DASH parse failed ($e), fetching via network');
@@ -1687,6 +1791,7 @@ class DownloadService extends ChangeNotifier {
             completedSegments: completedSegments,
             totalSegments: totalSegments,
           ),
+          throttleNotify: true,
         );
         if (completedSegments % 15 == 0 || completedSegments == totalSegments) {
           unawaited(_persistActiveQueue());
@@ -1892,10 +1997,19 @@ class DownloadService extends ChangeNotifier {
     unawaited(_syncWakelock());
   }
 
-  void _updateItem(String id, DownloadItem Function(DownloadItem) updater) {
+  void _updateItem(
+    String id,
+    DownloadItem Function(DownloadItem) updater, {
+    bool throttleNotify = false,
+  }) {
     final idx = _items.indexWhere((e) => e.id == id);
     if (idx == -1) return;
     _items[idx] = updater(_items[idx]);
-    notifyListeners();
+    if (throttleNotify) {
+      _notifyListenersThrottled();
+    } else {
+      _hasPendingNotify = false;
+      notifyListeners();
+    }
   }
 }

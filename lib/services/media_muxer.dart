@@ -1,38 +1,55 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:ffmpeg_kit_flutter_new_min/ffmpeg_kit.dart';
 import 'package:ffmpeg_kit_flutter_new_min/return_code.dart';
 
 /// Lossless stream-copy remuxer/muxer powered by FFmpegKit.
-/// Converts MPEG-TS (.ts) and fragmented MP4 (.m4s) streams (including
-/// separate HLS/DASH video + audio tracks) into standard iOS/Photos-compatible
-/// `.mp4` files with `+faststart` moov atom positioning.
+/// Uses executeWithArgumentsAsync so large 1-2 GB MP4 remux operations never
+/// block the Flutter UI thread on iOS.
 class MediaMuxer {
   String? lastErrorLog;
 
   Future<bool> _run(List<String> args, String outputPath) async {
-    final session = await FFmpegKit.executeWithArguments(args);
-    final returnCode = await session.getReturnCode();
-    if (ReturnCode.isSuccess(returnCode)) {
-      final outFile = File(outputPath);
-      if (outFile.existsSync() && outFile.lengthSync() > 0) {
-        lastErrorLog = null;
-        return true;
-      }
-    }
+    final completer = Completer<bool>();
 
-    try {
-      final logs = await session.getLogs();
-      final tail = logs
-          .map((l) => l.getMessage().trim())
-          .where((m) => m.isNotEmpty)
-          .toList();
-      final slice = tail.length > 12 ? tail.sublist(tail.length - 12) : tail;
-      lastErrorLog = 'FFmpeg exit=${returnCode?.getValue()}: ${slice.join(' | ')}';
-    } catch (_) {
-      lastErrorLog = 'FFmpeg exit=${returnCode?.getValue()}';
-    }
-    return false;
+    await FFmpegKit.executeWithArgumentsAsync(
+      args,
+      (session) async {
+        try {
+          final returnCode = await session.getReturnCode();
+          if (ReturnCode.isSuccess(returnCode)) {
+            final outFile = File(outputPath);
+            if (outFile.existsSync() && outFile.lengthSync() > 0) {
+              lastErrorLog = null;
+              if (!completer.isCompleted) completer.complete(true);
+              return;
+            }
+          }
+
+          try {
+            final logs = await session.getLogs();
+            final tail = logs
+                .map((l) => l.getMessage().trim())
+                .where((m) => m.isNotEmpty)
+                .toList();
+            final slice =
+                tail.length > 12 ? tail.sublist(tail.length - 12) : tail;
+            lastErrorLog =
+                'FFmpeg exit=${returnCode?.getValue()}: ${slice.join(' | ')}';
+          } catch (_) {
+            lastErrorLog = 'FFmpeg exit=${returnCode?.getValue()}';
+          }
+
+          if (!completer.isCompleted) completer.complete(false);
+        } catch (e) {
+          lastErrorLog = 'FFmpeg callback error: $e';
+          if (!completer.isCompleted) completer.complete(false);
+        }
+      },
+    );
+
+    return completer.future;
   }
 
   /// Remuxes a single container (e.g., concatenated `.ts` or fMP4) into `.mp4`.
@@ -100,7 +117,6 @@ class MediaMuxer {
       return true;
     }
 
-    // Fallback without explicit bitstream filter or stream mapping
     return _run([
       '-y',
       '-i',

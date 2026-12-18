@@ -22,11 +22,11 @@ class _BrowserTab {
   final MediaProbeService probeService = MediaProbeService();
   final List<DetectedMedia> detectedMedia = [];
   final Map<String, int> detectedIndexByUrl = {};
+  final ValueNotifier<double> loadProgressNotifier = ValueNotifier<double>(0.0);
 
   InAppWebViewController? controller;
   String title = 'New Tab';
   String url;
-  double loadProgress = 0.0;
   bool canGoBack = false;
   bool canGoForward = false;
   bool isClosed = false;
@@ -116,9 +116,22 @@ class BrowserScreenState extends State<BrowserScreen> {
 
   @override
   void dispose() {
+    for (final tab in _tabs) {
+      tab.loadProgressNotifier.dispose();
+    }
     _urlController.dispose();
     _urlFocusNode.dispose();
     super.dispose();
+  }
+
+  Future<void> _pauseTabMedia(_BrowserTab tab) async {
+    if (tab.isClosed || tab.controller == null) return;
+    try {
+      await tab.controller!.evaluateJavascript(
+        source:
+            "document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();}catch(e){}});",
+      );
+    } catch (_) {}
   }
 
   _BrowserTab _createTab({
@@ -144,6 +157,9 @@ class BrowserScreenState extends State<BrowserScreen> {
   }) {
     final target = url.trim().isEmpty ? _homeUrl : url.trim();
     final newTab = _createTab(url: target, windowId: windowId);
+    if (switchToTab && _tabs.isNotEmpty) {
+      unawaited(_pauseTabMedia(_activeTab));
+    }
     setState(() {
       _tabs.add(newTab);
       if (switchToTab) {
@@ -155,6 +171,9 @@ class BrowserScreenState extends State<BrowserScreen> {
 
   void _switchToTab(int index) {
     if (index < 0 || index >= _tabs.length) return;
+    if (index != _activeTabIndex) {
+      unawaited(_pauseTabMedia(_activeTab));
+    }
     setState(() {
       _activeTabIndex = index;
       _urlController.text = _tabs[index].url;
@@ -187,11 +206,11 @@ class BrowserScreenState extends State<BrowserScreen> {
 
     // Never destroy the last remaining WKWebView; reset it safely to home instead.
     if (_tabs.length == 1) {
+      tab.loadProgressNotifier.value = 0.0;
       setState(() {
         tab.clearDetectedMedia();
         tab.url = _homeUrl;
         tab.title = 'New Tab';
-        tab.loadProgress = 0.0;
         _urlController.text = _homeUrl;
       });
       onUpdated?.call();
@@ -263,6 +282,7 @@ class BrowserScreenState extends State<BrowserScreen> {
           _urlController.text = _homeUrl;
         } else {
           _tabs.removeAt(currentIdx);
+          tab.loadProgressNotifier.dispose();
           if (_activeTabIndex >= _tabs.length) {
             _activeTabIndex = _tabs.length - 1;
           } else if (currentIdx < _activeTabIndex) {
@@ -1946,9 +1966,7 @@ class BrowserScreenState extends State<BrowserScreen> {
       },
       onProgressChanged: (controller, progress) {
         if (!mounted || tab.isClosed) return;
-        setState(() {
-          tab.loadProgress = progress / 100.0;
-        });
+        tab.loadProgressNotifier.value = progress / 100.0;
       },
     );
   }
@@ -2261,8 +2279,15 @@ class BrowserScreenState extends State<BrowserScreen> {
                 ],
               ),
             ),
-            if (tab.loadProgress > 0 && tab.loadProgress < 1.0)
-              LinearProgressIndicator(value: tab.loadProgress, minHeight: 2),
+            ValueListenableBuilder<double>(
+              valueListenable: tab.loadProgressNotifier,
+              builder: (_, progress, __) {
+                if (progress <= 0 || progress >= 1.0) {
+                  return const SizedBox.shrink();
+                }
+                return LinearProgressIndicator(value: progress, minHeight: 2);
+              },
+            ),
             Expanded(
               child: IndexedStack(
                 index: _activeTabIndex.clamp(0, _tabs.length - 1),
