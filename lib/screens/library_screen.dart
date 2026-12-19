@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_file_dialog/flutter_file_dialog.dart';
 import 'package:gal/gal.dart';
+import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 
 import '../models/download_item.dart';
 import '../services/download_service.dart';
+import '../utils/app_toast.dart';
 import 'video_player_screen.dart';
 
 class LibraryScreen extends StatelessWidget {
@@ -26,6 +29,48 @@ class LibraryScreen extends StatelessWidget {
     return '${value.toStringAsFixed(1)} ${units[unitIdx]}';
   }
 
+  String _buildExportFileName(DownloadItem item, String filePath) {
+    final ext = p.extension(filePath);
+    final sanitized = item.title
+        .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (sanitized.isEmpty) {
+      return p.basename(filePath);
+    }
+    if (ext.isNotEmpty && !sanitized.toLowerCase().endsWith(ext.toLowerCase())) {
+      return '$sanitized$ext';
+    }
+    return sanitized;
+  }
+
+  Future<void> _exportToFiles(BuildContext context, DownloadItem item) async {
+    final filePath = item.filePath;
+    if (filePath == null) return;
+    final messenger = ScaffoldMessenger.of(context);
+
+    try {
+      final fileName = _buildExportFileName(item, filePath);
+      final savedPath = await FlutterFileDialog.saveFile(
+        params: SaveFileDialogParams(
+          sourceFilePath: filePath,
+          fileName: fileName,
+        ),
+      );
+      if (savedPath != null) {
+        showAppToastWithMessenger(
+          messenger,
+          content: const Text('File copy exported to Files.'),
+        );
+      }
+    } catch (e) {
+      showAppToastWithMessenger(
+        messenger,
+        content: Text('Failed to export to Files: $e'),
+      );
+    }
+  }
+
   Future<void> _exportToGallery(BuildContext context, DownloadItem item) async {
     final filePath = item.filePath;
     if (filePath == null) return;
@@ -33,20 +78,19 @@ class LibraryScreen extends StatelessWidget {
 
     try {
       await Gal.putVideo(filePath, album: 'ARJ Video Downloader');
-      messenger.showSnackBar(
-        const SnackBar(
-          content: Text('Video copy exported to Photos.'),
-        ),
+      showAppToastWithMessenger(
+        messenger,
+        content: const Text('Video copy exported to Photos.'),
       );
     } on GalException catch (e) {
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text('Failed to export to Photos: ${e.type.message}'),
-        ),
+      showAppToastWithMessenger(
+        messenger,
+        content: Text('Failed to export to Photos: ${e.type.message}'),
       );
     } catch (e) {
-      messenger.showSnackBar(
-        SnackBar(content: Text('Failed to export to Photos: $e')),
+      showAppToastWithMessenger(
+        messenger,
+        content: Text('Failed to export to Photos: $e'),
       );
     }
   }
@@ -111,10 +155,7 @@ class LibraryScreen extends StatelessWidget {
         ),
       );
     } else {
-      await Share.shareXFiles(
-        [XFile(item.filePath!)],
-        text: item.title,
-      );
+      await Share.shareXFiles([XFile(item.filePath!)]);
     }
   }
 
@@ -211,11 +252,12 @@ class LibraryScreen extends StatelessWidget {
                                     await _showRenameDialog(context, item);
                                   } else if (value == 'export_gallery') {
                                     await _exportToGallery(context, item);
+                                  } else if (value == 'export_files') {
+                                    await _exportToFiles(context, item);
                                   } else if (value == 'share' &&
                                       item.filePath != null) {
                                     await Share.shareXFiles(
                                       [XFile(item.filePath!)],
-                                      text: item.title,
                                     );
                                   } else if (value == 'delete') {
                                     await downloadService
@@ -239,6 +281,10 @@ class LibraryScreen extends StatelessWidget {
                                       value: 'export_gallery',
                                       child: Text('Export Copy to Photos'),
                                     ),
+                                  const PopupMenuItem(
+                                    value: 'export_files',
+                                    child: Text('Export Copy to Files'),
+                                  ),
                                   const PopupMenuItem(
                                     value: 'share',
                                     child: Text('Share Copy'),

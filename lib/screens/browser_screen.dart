@@ -14,6 +14,7 @@ import '../services/history_service.dart';
 import '../services/hls_parser.dart';
 import '../services/media_probe_service.dart';
 import '../services/media_sniffer_script.dart';
+import '../utils/app_toast.dart';
 
 class _BrowserTab {
   final String id;
@@ -188,7 +189,7 @@ class BrowserScreenState extends State<BrowserScreen> {
     _openNewTab(url, switchToTab: true);
   }
 
-  void _openNewTab(
+  _BrowserTab _openNewTab(
     String url, {
     bool switchToTab = true,
   }) {
@@ -226,6 +227,7 @@ class BrowserScreenState extends State<BrowserScreen> {
     if (reused) {
       unawaited(_loadUrlSafe(tab, target));
     }
+    return tab;
   }
 
   void _switchToTab(int index) {
@@ -442,13 +444,10 @@ class BrowserScreenState extends State<BrowserScreen> {
     await _activeTab.controller?.reload();
 
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        behavior: SnackBarBehavior.floating,
-        content: Text(
-          nextMode ? 'Desktop mode enabled' : 'Mobile Safari mode enabled',
-        ),
-        duration: const Duration(seconds: 2),
+    showAppToast(
+      context,
+      content: Text(
+        nextMode ? 'Desktop mode enabled' : 'Mobile Safari mode enabled',
       ),
     );
   }
@@ -466,15 +465,12 @@ class BrowserScreenState extends State<BrowserScreen> {
     await _activeTab.controller?.reload();
 
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        behavior: SnackBarBehavior.floating,
-        content: Text(
-          nextEnabled
-              ? 'Ad-Blocker enabled'
-              : 'Ad-Blocker disabled (helps with anti-adblock sites)',
-        ),
-        duration: const Duration(seconds: 2),
+    showAppToast(
+      context,
+      content: Text(
+        nextEnabled
+            ? 'Ad-Blocker enabled'
+            : 'Ad-Blocker disabled (helps with anti-adblock sites)',
       ),
     );
   }
@@ -491,15 +487,12 @@ class BrowserScreenState extends State<BrowserScreen> {
     await _activeTab.controller?.reload();
 
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        behavior: SnackBarBehavior.floating,
-        content: Text(
-          nextSafe
-              ? 'Safe Sniffer enabled (non-invasive player mode)'
-              : 'Full Sniffer enabled',
-        ),
-        duration: const Duration(seconds: 2),
+    showAppToast(
+      context,
+      content: Text(
+        nextSafe
+            ? 'Safe Sniffer enabled (non-invasive player mode)'
+            : 'Full Sniffer enabled',
       ),
     );
   }
@@ -511,12 +504,10 @@ class BrowserScreenState extends State<BrowserScreen> {
       title: tab.title,
     );
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          added ? 'Added to Bookmarks' : 'Removed from Bookmarks',
-        ),
-        duration: const Duration(seconds: 2),
+    showAppToast(
+      context,
+      content: Text(
+        added ? 'Added to Bookmarks' : 'Removed from Bookmarks',
       ),
     );
   }
@@ -528,12 +519,9 @@ class BrowserScreenState extends State<BrowserScreen> {
     if (text.isEmpty) return;
     await Clipboard.setData(ClipboardData(text: text));
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        behavior: SnackBarBehavior.floating,
-        content: Text('URL copied'),
-        duration: Duration(seconds: 2),
-      ),
+    showAppToast(
+      context,
+      content: const Text('URL copied'),
     );
   }
 
@@ -583,12 +571,9 @@ class BrowserScreenState extends State<BrowserScreen> {
     final pasted = (data?.text ?? '').replaceAll('\n', '').trim();
     if (!mounted) return;
     if (pasted.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          behavior: SnackBarBehavior.floating,
-          content: Text('Clipboard is empty'),
-          duration: Duration(seconds: 2),
-        ),
+      showAppToast(
+        context,
+        content: const Text('Clipboard is empty'),
       );
       return;
     }
@@ -893,13 +878,12 @@ class BrowserScreenState extends State<BrowserScreen> {
                 onTap: () {
                   Navigator.of(sheetCtx).pop();
                   _openNewTab(url, switchToTab: false);
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: const Text('Opened in new tab'),
-                      action: SnackBarAction(
-                        label: 'Switch',
-                        onPressed: () => _switchToTab(_tabs.length - 1),
-                      ),
+                  showAppToast(
+                    context,
+                    content: const Text('Opened in new tab'),
+                    action: SnackBarAction(
+                      label: 'Switch',
+                      onPressed: () => _switchToTab(_tabs.length - 1),
                     ),
                   );
                 },
@@ -922,8 +906,9 @@ class BrowserScreenState extends State<BrowserScreen> {
                     title: title,
                   );
                   if (!mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Link added to Bookmarks')),
+                  showAppToast(
+                    context,
+                    content: const Text('Link added to Bookmarks'),
                   );
                 },
               ),
@@ -934,8 +919,9 @@ class BrowserScreenState extends State<BrowserScreen> {
                   Navigator.of(sheetCtx).pop();
                   await Clipboard.setData(ClipboardData(text: url));
                   if (!mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Link copied')),
+                  showAppToast(
+                    context,
+                    content: const Text('Link copied'),
                   );
                 },
               ),
@@ -964,8 +950,32 @@ class BrowserScreenState extends State<BrowserScreen> {
     }
 
     if (!mounted) return false;
-    // Open as an independent recycled/fresh tab (avoids iOS windowId parent-child crash)
-    _openNewTab(targetUrl, switchToTab: true);
+    // Skip duplicate popup tabs for the exact same URL already open in background
+    if (_tabs.any((t) => t != _activeTab && t.url == targetUrl)) {
+      return false;
+    }
+
+    // Open site-triggered popups/target="_blank" in a background tab so ad
+    // popups never hijack the active tab; user can tap "Switch" if desired.
+    final openedTab = _openNewTab(targetUrl, switchToTab: false);
+    final host = rawUri?.host ?? '';
+    showAppToast(
+      context,
+      content: Text(
+        host.isNotEmpty
+            ? 'Opened in background tab: $host'
+            : 'Opened in background tab',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      action: SnackBarAction(
+        label: 'Switch',
+        onPressed: () {
+          final idx = _tabs.indexOf(openedTab);
+          if (idx != -1) _switchToTab(idx);
+        },
+      ),
+    );
     return false;
   }
 
@@ -1082,35 +1092,30 @@ class BrowserScreenState extends State<BrowserScreen> {
     );
 
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..clearSnackBars()
-      ..showSnackBar(
-        SnackBar(
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 3),
-          content: Row(
-            children: [
-              Icon(
-                Icons.downloading,
-                color: Theme.of(context).colorScheme.onInverseSurface,
-                size: 18,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  'Download started: $displayName',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            ],
+    showAppToast(
+      context,
+      content: Row(
+        children: [
+          Icon(
+            Icons.downloading,
+            color: Theme.of(context).colorScheme.onInverseSurface,
+            size: 18,
           ),
-          action: SnackBarAction(
-            label: 'View',
-            onPressed: widget.onOpenDownloads,
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'Download started: $displayName',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
-        ),
-      );
+        ],
+      ),
+      action: SnackBarAction(
+        label: 'View',
+        onPressed: widget.onOpenDownloads,
+      ),
+    );
   }
 
   Future<NavigationActionPolicy> _handleShouldOverrideUrlLoading(
@@ -1192,16 +1197,12 @@ class BrowserScreenState extends State<BrowserScreen> {
 
         if (parsed != null && parsed.isDrmProtected) {
           if (!mounted) return;
-          ScaffoldMessenger.of(context)
-            ..clearSnackBars()
-            ..showSnackBar(
-              const SnackBar(
-                behavior: SnackBarBehavior.floating,
-                content: Text(
-                  'This video is DRM-protected (Widevine/FairPlay) and cannot be downloaded.',
-                ),
-              ),
-            );
+          showAppToast(
+            context,
+            content: const Text(
+              'This video is DRM-protected (Widevine/FairPlay) and cannot be downloaded.',
+            ),
+          );
           return;
         }
 
@@ -1232,35 +1233,30 @@ class BrowserScreenState extends State<BrowserScreen> {
 
       if (!mounted) return;
       Navigator.of(context).maybePop();
-      ScaffoldMessenger.of(context)
-        ..clearSnackBars()
-        ..showSnackBar(
-          SnackBar(
-            behavior: SnackBarBehavior.floating,
-            duration: const Duration(seconds: 3),
-            content: Row(
-              children: [
-                Icon(
-                  Icons.downloading,
-                  color: Theme.of(context).colorScheme.onInverseSurface,
-                  size: 18,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    'Download started: ${enriched.displayTitle}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
+      showAppToast(
+        context,
+        content: Row(
+          children: [
+            Icon(
+              Icons.downloading,
+              color: Theme.of(context).colorScheme.onInverseSurface,
+              size: 18,
             ),
-            action: SnackBarAction(
-              label: 'View',
-              onPressed: widget.onOpenDownloads,
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Download started: ${enriched.displayTitle}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
-          ),
-        );
+          ],
+        ),
+        action: SnackBarAction(
+          label: 'View',
+          onPressed: widget.onOpenDownloads,
+        ),
+      );
     } finally {
       if (mounted) {
         setState(() {
@@ -2189,6 +2185,11 @@ class BrowserScreenState extends State<BrowserScreen> {
           }
         });
         await _updateNavButtons(tab);
+        if (tab != _activeTab) {
+          // Prevent background popup/ad tabs from playing audio or wasting CPU
+          unawaited(_pauseTabMedia(tab));
+          return;
+        }
         if (tab.url.isNotEmpty && !tab.isClosed) {
           unawaited(
             widget.historyService.recordVisit(
@@ -2487,15 +2488,12 @@ class BrowserScreenState extends State<BrowserScreen> {
                   } else if (value == 'block_apps') {
                     setState(() => _blockExternalApps = !_blockExternalApps);
                     if (!mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        behavior: SnackBarBehavior.floating,
-                        content: Text(
-                          _blockExternalApps
-                              ? 'External app redirects blocked'
-                              : 'External app redirects allowed',
-                        ),
-                        duration: const Duration(seconds: 2),
+                    showAppToast(
+                      context,
+                      content: Text(
+                        _blockExternalApps
+                            ? 'External app redirects blocked'
+                            : 'External app redirects allowed',
                       ),
                     );
                   } else if (value == 'safe_sniffer') {

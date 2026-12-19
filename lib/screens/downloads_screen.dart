@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../models/download_item.dart';
 import '../services/download_service.dart';
+import '../utils/app_toast.dart';
 
 class DownloadsScreen extends StatelessWidget {
   final DownloadService downloadService;
@@ -45,15 +46,10 @@ class DownloadsScreen extends StatelessWidget {
     final logText = _buildFallbackLog(item);
     final messenger = ScaffoldMessenger.of(context);
     await Clipboard.setData(ClipboardData(text: logText));
-    messenger
-      ..clearSnackBars()
-      ..showSnackBar(
-        const SnackBar(
-          behavior: SnackBarBehavior.floating,
-          content: Text('Error log copied to clipboard'),
-          duration: Duration(seconds: 2),
-        ),
-      );
+    showAppToastWithMessenger(
+      messenger,
+      content: const Text('Error log copied to clipboard'),
+    );
   }
 
   void _showErrorLogDialog(BuildContext context, DownloadItem item) {
