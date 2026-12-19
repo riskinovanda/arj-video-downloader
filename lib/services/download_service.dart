@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:background_downloader/background_downloader.dart';
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';
 import 'package:encrypt/encrypt.dart' as enc;
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
@@ -13,6 +14,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../models/detected_media.dart';
 import '../models/download_item.dart';
+import '../models/vault_folder.dart';
 import 'dash_parser.dart';
 import 'hls_parser.dart';
 import 'media_muxer.dart';
@@ -192,6 +194,65 @@ int _stitchPartsWorker(_StitchJobArgs args) {
   return totalBytes;
 }
 
+class _SpeedSample {
+  final int timeMs;
+  final int bytes;
+
+  const _SpeedSample(this.timeMs, this.bytes);
+}
+
+/// Rolling-window (2.5s) smoothed download speed & ETA estimator.
+class DownloadSpeedTracker {
+  final List<_SpeedSample> _samples = [];
+  double _smoothedBps = 0.0;
+
+  double get bytesPerSecond => _smoothedBps;
+
+  void recordBytes(int deltaBytes, {int? nowMs}) {
+    if (deltaBytes <= 0) return;
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    _samples.add(_SpeedSample(now, deltaBytes));
+    const windowMs = 2500;
+    final cutoff = now - windowMs;
+    while (_samples.length > 1 && _samples.first.timeMs < cutoff) {
+      _samples.removeAt(0);
+    }
+    final oldestMs = _samples.first.timeMs;
+    final spanMs = (now - oldestMs).clamp(300, windowMs);
+    var sumBytes = 0;
+    for (final s in _samples) {
+      sumBytes += s.bytes;
+    }
+    final instantBps = sumBytes * 1000.0 / spanMs;
+    if (_smoothedBps <= 0) {
+      _smoothedBps = instantBps;
+    } else {
+      _smoothedBps = (_smoothedBps * 0.45) + (instantBps * 0.55);
+    }
+  }
+
+  int? estimateEtaSeconds({
+    required int receivedBytes,
+    int totalBytes = 0,
+    int completedSegments = 0,
+    int totalSegments = 0,
+  }) {
+    if (_smoothedBps < 1024) return null;
+    if (totalBytes > 0 && receivedBytes < totalBytes) {
+      return ((totalBytes - receivedBytes) / _smoothedBps).ceil();
+    }
+    if (totalSegments > 0 &&
+        completedSegments > 0 &&
+        completedSegments < totalSegments &&
+        receivedBytes > 0) {
+      final avgSegBytes = receivedBytes / completedSegments;
+      final remainingBytes = (totalSegments - completedSegments) * avgSegBytes;
+      return (remainingBytes / _smoothedBps).ceil();
+    }
+    return null;
+  }
+}
+
 class _SegmentFetchTask {
   final int index;
   final String url;
@@ -211,10 +272,13 @@ class _SegmentFetchTask {
 class DownloadService extends ChangeNotifier {
   static const String _storageKey = 'arj_completed_downloads_v1';
   static const String _activeStorageKey = 'arj_active_downloads_v1';
+  static const String _foldersStorageKey = 'arj_vault_folders_v1';
   static const String _privateVaultDirName = 'ARJPrivateVault';
   static const String _workRootDirName = 'ARJWork';
   static const int _maxSegmentRetries = 3;
+  static const int _maxForegroundSegmentWorkers = 10;
   static const int _maxWindowedBgSegments = 30;
+  static const int _multiConnMinBytes = 5 * 1024 * 1024; // 5 MB
 
   final Dio _dio = Dio(
     BaseOptions(
@@ -222,14 +286,33 @@ class DownloadService extends ChangeNotifier {
       receiveTimeout: const Duration(seconds: 60),
       followRedirects: true,
       maxRedirects: 5,
+      headers: const {'Connection': 'keep-alive'},
     ),
   );
 
+  DownloadService() {
+    final adapter = _dio.httpClientAdapter;
+    if (adapter is IOHttpClientAdapter) {
+      adapter.createHttpClient = () {
+        final client = HttpClient();
+        client.maxConnectionsPerHost = 12;
+        client.idleTimeout = const Duration(seconds: 30);
+        client.connectionTimeout = const Duration(seconds: 20);
+        return client;
+      };
+    }
+  }
+
   final MediaMuxer _muxer = MediaMuxer();
   final List<DownloadItem> _items = [];
+  final List<VaultFolder> _folders = [];
   final Map<String, CancelToken> _cancelTokens = {};
   final Map<String, _DownloadRequestSpec> _retrySpecs = {};
   final Set<String> _pausedIds = {};
+
+  // Hybrid Foreground/Background lifecycle & adaptive CDN throttling state
+  bool _isAppInBackground = false;
+  DateTime? _rateLimitUntil;
 
   // Throttle high-frequency progress notifications to ~4 FPS to keep UI silky smooth
   Timer? _notifyThrottleTimer;
@@ -257,6 +340,33 @@ class DownloadService extends ChangeNotifier {
   List<DownloadItem> get completedDownloads =>
       _items.where((e) => e.status == DownloadStatus.completed).toList();
 
+  List<VaultFolder> get folders => List.unmodifiable(_folders);
+
+  VaultFolder? folderById(String? id) {
+    if (id == null) return null;
+    for (final folder in _folders) {
+      if (folder.id == id) return folder;
+    }
+    return null;
+  }
+
+  List<DownloadItem> completedDownloadsInFolder(String? folderId) {
+    final validFolderIds = _folders.map((f) => f.id).toSet();
+    if (folderId == null) {
+      return completedDownloads
+          .where((e) => e.folderId == null || !validFolderIds.contains(e.folderId))
+          .toList();
+    }
+    return completedDownloads.where((e) => e.folderId == folderId).toList();
+  }
+
+  int itemCountInFolder(String folderId) =>
+      completedDownloads.where((e) => e.folderId == folderId).length;
+
+  int bytesInFolder(String folderId) => completedDownloads
+      .where((e) => e.folderId == folderId)
+      .fold<int>(0, (sum, item) => sum + (item.totalBytes > 0 ? item.totalBytes : 0));
+
   int get totalVaultBytes => completedDownloads.fold<int>(
         0,
         (sum, item) => sum + (item.totalBytes > 0 ? item.totalBytes : 0),
@@ -264,11 +374,49 @@ class DownloadService extends ChangeNotifier {
 
   bool canRetry(String id) => _retrySpecs.containsKey(id);
 
+  /// Resolves a stored Private Vault file path against the current container's
+  /// [vaultDirPath], surviving iOS sandbox container UUID rotations across
+  /// TestFlight and App Store updates.
+  @visibleForTesting
+  static String? resolveVaultFilePath(String? storedPath, String vaultDirPath) {
+    if (storedPath == null || storedPath.trim().isEmpty) return null;
+    if (File(storedPath).existsSync()) return storedPath;
+    final fileName = p.basename(storedPath);
+    if (fileName.isEmpty) return null;
+    final relocated = p.join(vaultDirPath, fileName);
+    if (File(relocated).existsSync()) return relocated;
+    return null;
+  }
+
+  static String _titleFromOrphanFilename(String fileName) {
+    final withoutExt = p.basenameWithoutExtension(fileName);
+    final strippedTs = withoutExt.replaceFirst(RegExp(r'_\d{12,}$'), '');
+    final readable = strippedTs.replaceAll('_', ' ').trim();
+    return readable.isNotEmpty ? readable : fileName;
+  }
+
   Future<void> init() async {
     await _ensureBackgroundDownloaderReady();
 
     final prefs = await SharedPreferences.getInstance();
     final loaded = <DownloadItem>[];
+
+    // 0. Restore Private Vault folders
+    final rawFolders = prefs.getString(_foldersStorageKey);
+    if (rawFolders != null && rawFolders.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawFolders) as List<dynamic>;
+        _folders
+          ..clear()
+          ..addAll(
+            decoded
+                .whereType<Map<String, dynamic>>()
+                .map(VaultFolder.fromJson),
+          );
+      } catch (_) {
+        // Ignore corrupt persisted folders
+      }
+    }
 
     // 1. Restore persisted active/paused/failed queue (survives app kill)
     final rawActive = prefs.getString(_activeStorageKey);
@@ -303,7 +451,17 @@ class DownloadService extends ChangeNotifier {
       }
     }
 
-    // 2. Restore completed private vault videos
+    // 2. Restore completed private vault files (relocating paths if iOS rotated
+    // the sandbox container UUID during an app update)
+    Directory? vaultDir;
+    try {
+      vaultDir = await _getVideosDirectory();
+    } catch (_) {
+      vaultDir = null;
+    }
+
+    var completedMetadataChanged = false;
+    final trackedVaultFiles = <String>{};
     final rawCompleted = prefs.getString(_storageKey);
     if (rawCompleted != null && rawCompleted.isNotEmpty) {
       try {
@@ -311,8 +469,20 @@ class DownloadService extends ChangeNotifier {
         for (final entry in decoded) {
           if (entry is! Map<String, dynamic>) continue;
           final item = DownloadItem.fromJson(entry);
-          if (item.filePath != null && File(item.filePath!).existsSync()) {
-            loaded.add(item);
+          final resolvedPath = vaultDir != null
+              ? resolveVaultFilePath(item.filePath, vaultDir.path)
+              : (item.filePath != null && File(item.filePath!).existsSync()
+                  ? item.filePath
+                  : null);
+          if (resolvedPath != null) {
+            final updatedItem = resolvedPath != item.filePath
+                ? item.copyWith(filePath: resolvedPath)
+                : item;
+            if (resolvedPath != item.filePath) {
+              completedMetadataChanged = true;
+            }
+            loaded.add(updatedItem);
+            trackedVaultFiles.add(p.basename(resolvedPath));
           }
         }
       } catch (_) {
@@ -320,11 +490,59 @@ class DownloadService extends ChangeNotifier {
       }
     }
 
-    if (loaded.isNotEmpty) {
+    // 3. Auto-recover any orphaned files sitting inside ARJPrivateVault
+    // (e.g., files preserved across an earlier iOS update whose old UUID path
+    // was previously dropped from SharedPreferences).
+    if (vaultDir != null && vaultDir.existsSync()) {
+      try {
+        final entities = vaultDir.listSync().whereType<File>().toList()
+          ..sort((a, b) {
+            final tA = a.lastModifiedSync();
+            final tB = b.lastModifiedSync();
+            return tB.compareTo(tA);
+          });
+        for (final file in entities) {
+          final fileName = p.basename(file.path);
+          if (fileName.startsWith('.') || trackedVaultFiles.contains(fileName)) {
+            continue;
+          }
+          final size = file.lengthSync();
+          if (size <= 0) continue;
+
+          final detectedFmt = DetectedMedia.detectFormat(fileName);
+          final effectiveFmt =
+              detectedFmt == MediaFormat.unknown ? MediaFormat.file : detectedFmt;
+          final modified = file.lastModifiedSync();
+          loaded.add(
+            DownloadItem(
+              id: 'recovered_${modified.millisecondsSinceEpoch}_${fileName.hashCode.abs()}',
+              title: _titleFromOrphanFilename(fileName),
+              url: '',
+              format: effectiveFmt,
+              status: DownloadStatus.completed,
+              progress: 1.0,
+              receivedBytes: size,
+              totalBytes: size,
+              filePath: file.path,
+              createdAt: modified,
+            ),
+          );
+          trackedVaultFiles.add(fileName);
+          completedMetadataChanged = true;
+        }
+      } catch (_) {
+        // Ignore directory listing errors
+      }
+    }
+
+    if (loaded.isNotEmpty || _folders.isNotEmpty) {
       _items
         ..clear()
         ..addAll(loaded);
       notifyListeners();
+      if (completedMetadataChanged) {
+        unawaited(_persistCompleted());
+      }
     }
   }
 
@@ -339,12 +557,39 @@ class DownloadService extends ChangeNotifier {
     }
   }
 
-  /// Syncs native iOS URLSession completions that occurred while minimized.
+  /// Marks app as backgrounded so active segment/chunk loops seamlessly hand
+  /// off subsequent transfers to native iOS URLSession (`background_downloader`).
+  void onAppBackgrounded() {
+    _isAppInBackground = true;
+  }
+
+  /// Syncs native iOS URLSession completions that occurred while minimized
+  /// and re-enables the high-speed foreground Keep-Alive connection pool.
   Future<void> onAppResumed() async {
+    _isAppInBackground = false;
     try {
       await _ensureBackgroundDownloaderReady();
       await FileDownloader().resumeFromBackground();
     } catch (_) {}
+  }
+
+  Future<void> _respectRateLimit(CancelToken cancelToken) async {
+    final until = _rateLimitUntil;
+    if (until == null) return;
+    final waitMs = until.difference(DateTime.now()).inMilliseconds;
+    if (waitMs > 0 && !cancelToken.isCancelled) {
+      await Future<void>.delayed(
+        Duration(milliseconds: waitMs.clamp(100, 3000)),
+      );
+    }
+  }
+
+  void _triggerAdaptiveBackoff(int attempt) {
+    final backoffMs = (1000 * (attempt + 1)).clamp(1000, 3000);
+    final candidate = DateTime.now().add(Duration(milliseconds: backoffMs));
+    if (_rateLimitUntil == null || candidate.isAfter(_rateLimitUntil!)) {
+      _rateLimitUntil = candidate;
+    }
   }
 
   void _handleBgUpdate(TaskUpdate update) {
@@ -413,6 +658,14 @@ class DownloadService extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     final completed = completedDownloads.map((e) => e.toJson()).toList();
     await prefs.setString(_storageKey, jsonEncode(completed));
+  }
+
+  Future<void> _persistFolders() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _foldersStorageKey,
+      jsonEncode(_folders.map((e) => e.toJson()).toList()),
+    );
   }
 
   Future<void> _persistActiveQueue() async {
@@ -843,6 +1096,7 @@ class DownloadService extends ChangeNotifier {
     _items[idx] = _items[idx].copyWith(
       status: DownloadStatus.paused,
       errorMessage: null,
+      clearSpeed: true,
     );
     notifyListeners();
     await _persistActiveQueue();
@@ -1008,6 +1262,329 @@ class DownloadService extends ChangeNotifier {
     return 'bin';
   }
 
+  /// Probes whether a direct download URL supports HTTP byte-range requests
+  /// (`Accept-Ranges: bytes` / `206 Partial Content`) and returns its total size.
+  Future<({bool supportsRange, int totalLength})> _probeRangeSupport(
+    String url,
+    Map<String, String> headers,
+    CancelToken cancelToken,
+  ) async {
+    try {
+      final headResp = await _dio.head<void>(
+        url,
+        cancelToken: cancelToken,
+        options: Options(
+          headers: headers,
+          validateStatus: (code) => code != null && code < 500,
+        ),
+      );
+      if (headResp.statusCode != null &&
+          headResp.statusCode! >= 200 &&
+          headResp.statusCode! < 300) {
+        final acceptRanges =
+            (headResp.headers.value('accept-ranges') ?? '').toLowerCase();
+        final contentLen =
+            int.tryParse(headResp.headers.value('content-length') ?? '') ?? 0;
+        if (acceptRanges.contains('bytes') && contentLen > 0) {
+          return (supportsRange: true, totalLength: contentLen);
+        }
+      }
+    } catch (_) {
+      // Fall through to 1-byte Range GET probe
+    }
+
+    if (cancelToken.isCancelled) {
+      return (supportsRange: false, totalLength: 0);
+    }
+
+    try {
+      final rangeHeaders = <String, String>{
+        ...headers,
+        'Range': 'bytes=0-0',
+      };
+      final rangeResp = await _dio.get<List<int>>(
+        url,
+        cancelToken: cancelToken,
+        options: Options(
+          headers: rangeHeaders,
+          responseType: ResponseType.bytes,
+          validateStatus: (code) => code != null && code < 500,
+        ),
+      );
+      if (rangeResp.statusCode == 206) {
+        final contentRange = rangeResp.headers.value('content-range') ?? '';
+        final match = RegExp(r'/(\d+)$').firstMatch(contentRange.trim());
+        final total = int.tryParse(match?.group(1) ?? '') ?? 0;
+        if (total > 0) {
+          return (supportsRange: true, totalLength: total);
+        }
+      }
+    } catch (_) {}
+
+    return (supportsRange: false, totalLength: 0);
+  }
+
+  /// IDM-style multi-connection Range chunked downloader (4–6 parallel streams)
+  /// with per-chunk resume checkpoints, live speed/ETA reporting, background
+  /// URLSession handoff, and background-isolate stitching.
+  Future<bool> _downloadProgressiveMultiConnection({
+    required String id,
+    required String url,
+    required Map<String, String> headers,
+    required int totalLength,
+    required String destinationPath,
+    required CancelToken cancelToken,
+    required DownloadSpeedTracker speedTracker,
+    required StringBuffer trace,
+  }) async {
+    final workDir = await _getPersistentWorkDir(id);
+    final relativeWorkDir = '$_workRootDirName/$id';
+    final chunkCount = totalLength >= 30 * 1024 * 1024 ? 6 : 4;
+    final baseChunkSize = totalLength ~/ chunkCount;
+    trace.writeln(
+      'Multi-connection Range mode: chunks=$chunkCount, totalBytes=$totalLength',
+    );
+
+    final chunkRanges = <({int index, int start, int end, String path})>[];
+    for (var i = 0; i < chunkCount; i++) {
+      final start = i * baseChunkSize;
+      final end = (i == chunkCount - 1) ? (totalLength - 1) : ((i + 1) * baseChunkSize - 1);
+      chunkRanges.add((
+        index: i,
+        start: start,
+        end: end,
+        path: p.join(workDir.path, 'chunk_$i.part'),
+      ));
+    }
+
+    var totalReceived = 0;
+    for (final chunk in chunkRanges) {
+      final f = File(chunk.path);
+      if (f.existsSync()) {
+        final len = f.lengthSync();
+        final expectedLen = chunk.end - chunk.start + 1;
+        if (len > expectedLen) {
+          f.deleteSync();
+        } else {
+          totalReceived += len;
+        }
+      }
+    }
+
+    void emitProgress(int deltaBytes, {bool recordSpeed = true}) {
+      if (deltaBytes > 0) {
+        totalReceived += deltaBytes;
+        if (recordSpeed) {
+          speedTracker.recordBytes(deltaBytes);
+        }
+      }
+      final clamped =
+          totalLength > 0 ? (totalReceived / totalLength).clamp(0.0, 0.99) : 0.0;
+      final eta = speedTracker.estimateEtaSeconds(
+        receivedBytes: totalReceived,
+        totalBytes: totalLength,
+      );
+      _updateItem(
+        id,
+        (old) => old.copyWith(
+          status: DownloadStatus.downloading,
+          progress: clamped,
+          receivedBytes: totalReceived,
+          totalBytes: totalLength,
+          bytesPerSecond: speedTracker.bytesPerSecond,
+          etaSeconds: eta,
+        ),
+        throttleNotify: true,
+      );
+    }
+
+    if (totalReceived > 0) {
+      emitProgress(0, recordSpeed: false);
+    }
+
+    Object? chunkError;
+
+    Future<void> fetchChunk(
+      ({int index, int start, int end, String path}) chunk,
+    ) async {
+      final expectedLen = chunk.end - chunk.start + 1;
+      final partFile = File(chunk.path);
+
+      for (var attempt = 0; attempt < _maxSegmentRetries; attempt++) {
+        if (cancelToken.isCancelled || chunkError != null) return;
+        await _respectRateLimit(cancelToken);
+
+        var existingLen = partFile.existsSync() ? partFile.lengthSync() : 0;
+        if (existingLen == expectedLen) return;
+        if (existingLen > expectedLen) {
+          partFile.deleteSync();
+          totalReceived = (totalReceived - existingLen).clamp(0, totalLength);
+          existingLen = 0;
+        }
+
+        // If app is backgrounded, hand off this chunk cleanly to native URLSession
+        if (_isAppInBackground) {
+          if (existingLen > 0) {
+            partFile.deleteSync();
+            totalReceived = (totalReceived - existingLen).clamp(0, totalLength);
+            existingLen = 0;
+          }
+          final bgHeaders = <String, String>{
+            ...headers,
+            'Range': 'bytes=${chunk.start}-${chunk.end}',
+          };
+          final bgTask = DownloadTask(
+            taskId: 'chunk_${id}_${chunk.index}_a$attempt',
+            url: url,
+            filename: 'chunk_${chunk.index}.part',
+            directory: relativeWorkDir,
+            baseDirectory: BaseDirectory.applicationSupport,
+            headers: bgHeaders,
+            updates: Updates.status,
+            retries: 2,
+            allowPause: false,
+          );
+          final outcome = await _runNativeBackgroundTask(
+            downloadId: id,
+            task: bgTask,
+          );
+          if (cancelToken.isCancelled || outcome.status == TaskStatus.canceled) {
+            return;
+          }
+          if (outcome.status == TaskStatus.complete &&
+              partFile.existsSync() &&
+              partFile.lengthSync() == expectedLen) {
+            emitProgress(expectedLen);
+            return;
+          }
+          trace.writeln(
+            'Chunk[${chunk.index}] bg attempt=${attempt + 1} failed: ${outcome.errorSummary}',
+          );
+          continue;
+        }
+
+        final rangeStart = chunk.start + existingLen;
+        final chunkHeaders = <String, String>{
+          ...headers,
+          'Range': 'bytes=$rangeStart-${chunk.end}',
+        };
+
+        IOSink? sink;
+        try {
+          final response = await _dio.get<ResponseBody>(
+            url,
+            cancelToken: cancelToken,
+            options: Options(
+              headers: chunkHeaders,
+              responseType: ResponseType.stream,
+              validateStatus: (code) => code != null && code < 500,
+            ),
+          );
+
+          final status = response.statusCode ?? 0;
+          if (status == 429 || status == 503) {
+            _triggerAdaptiveBackoff(attempt);
+            trace.writeln('Chunk[${chunk.index}] HTTP $status -> backoff');
+            continue;
+          }
+          if (status != 206 && !(status == 200 && chunkCount == 1)) {
+            trace.writeln('Chunk[${chunk.index}] unexpected HTTP $status');
+            chunkError ??= Exception('Server rejected Range chunk (HTTP $status)');
+            return;
+          }
+
+          final body = response.data;
+          if (body == null) continue;
+
+          sink = partFile.openWrite(
+            mode: existingLen > 0 ? FileMode.append : FileMode.write,
+          );
+          var wroteThisAttempt = 0;
+          await for (final data in body.stream) {
+            if (cancelToken.isCancelled || chunkError != null) {
+              break;
+            }
+            if (data.isNotEmpty) {
+              sink.add(data);
+              wroteThisAttempt += data.length;
+              emitProgress(data.length);
+            }
+          }
+          await sink.flush();
+          await sink.close();
+          sink = null;
+
+          if (cancelToken.isCancelled || chunkError != null) return;
+
+          final finalLen = partFile.existsSync() ? partFile.lengthSync() : 0;
+          if (finalLen == expectedLen) {
+            return;
+          }
+          if (finalLen > expectedLen) {
+            partFile.deleteSync();
+            totalReceived = (totalReceived - finalLen).clamp(0, totalLength);
+          }
+          trace.writeln(
+            'Chunk[${chunk.index}] incomplete ($finalLen/$expectedLen, +$wroteThisAttempt), retrying...',
+          );
+        } on DioException catch (e) {
+          if (CancelToken.isCancel(e)) return;
+          final status = e.response?.statusCode;
+          if (status == 429 || status == 503) {
+            _triggerAdaptiveBackoff(attempt);
+          }
+          trace.writeln(
+            'Chunk[${chunk.index}] attempt=${attempt + 1} error: ${_formatDioError(e)}',
+          );
+        } catch (e) {
+          trace.writeln('Chunk[${chunk.index}] attempt=${attempt + 1} ex: $e');
+        } finally {
+          if (sink != null) {
+            try {
+              await sink.close();
+            } catch (_) {}
+          }
+        }
+      }
+
+      if (!cancelToken.isCancelled && chunkError == null) {
+        chunkError = Exception('Chunk #${chunk.index} failed after retries.');
+      }
+    }
+
+    await Future.wait(chunkRanges.map(fetchChunk));
+
+    if (cancelToken.isCancelled || _pausedIds.contains(id)) {
+      return true;
+    }
+    if (chunkError != null) {
+      trace.writeln('Multi-connection fallback triggered: $chunkError');
+      return false;
+    }
+
+    _updateItem(
+      id,
+      (old) => old.copyWith(
+        status: DownloadStatus.muxing,
+        progress: 0.96,
+        clearSpeed: true,
+      ),
+    );
+
+    final stitchSpecs = chunkRanges
+        .map((c) => _StitchPartSpec(partFilePath: c.path))
+        .toList();
+    final written = await compute(
+      _stitchPartsWorker,
+      _StitchJobArgs(
+        parts: stitchSpecs,
+        outputFilePath: destinationPath,
+        stripFakeTsHeaders: false,
+      ),
+    );
+    return written > 0 && File(destinationPath).existsSync();
+  }
+
   Future<void> _downloadProgressive({
     required String id,
     required String title,
@@ -1021,7 +1598,7 @@ class DownloadService extends ChangeNotifier {
     final trace = StringBuffer()
       ..writeln('=== ARJ Video Downloader Error Log ===')
       ..writeln('Time: ${DateTime.now().toIso8601String()}')
-      ..writeln('Type: Direct File / Progressive URLSession (${format.name})')
+      ..writeln('Type: Direct File / Progressive (${format.name})')
       ..writeln('Title: $title')
       ..writeln('URL: $url')
       ..writeln('Suggested Filename: ${suggestedFilename ?? 'none'}')
@@ -1029,6 +1606,7 @@ class DownloadService extends ChangeNotifier {
       ..writeln('Headers: ${_summarizeHeaders(headers)}');
 
     var completedSuccessfully = false;
+    final speedTracker = DownloadSpeedTracker();
     try {
       _updateItem(
         id,
@@ -1049,64 +1627,140 @@ class DownloadService extends ChangeNotifier {
       final relativeDir =
           needsRemuxToMp4 ? '$_workRootDirName/$id' : _privateVaultDirName;
 
-      if (needsRemuxToMp4) {
-        await _getPersistentWorkDir(id);
+      final targetDir = needsRemuxToMp4
+          ? await _getPersistentWorkDir(id)
+          : videosDir;
+      final expectedDestPath = p.join(targetDir.path, fileName);
+
+      String? downloadedPath;
+
+      // Try IDM-style multi-connection download when foreground & server supports Range (>= 5 MB)
+      if (!_isAppInBackground) {
+        final probe = await _probeRangeSupport(url, headers, cancelToken);
+        if (cancelToken.isCancelled || _pausedIds.contains(id)) {
+          if (!_pausedIds.contains(id)) {
+            _updateItem(
+              id,
+              (old) => old.copyWith(
+                status: DownloadStatus.cancelled,
+                clearSpeed: true,
+              ),
+            );
+            unawaited(_persistActiveQueue());
+          }
+          return;
+        }
+        if (probe.supportsRange && probe.totalLength >= _multiConnMinBytes) {
+          final multiOk = await _downloadProgressiveMultiConnection(
+            id: id,
+            url: url,
+            headers: headers,
+            totalLength: probe.totalLength,
+            destinationPath: expectedDestPath,
+            cancelToken: cancelToken,
+            speedTracker: speedTracker,
+            trace: trace,
+          );
+          if (_pausedIds.contains(id)) {
+            return;
+          }
+          if (cancelToken.isCancelled) {
+            _updateItem(
+              id,
+              (old) => old.copyWith(
+                status: DownloadStatus.cancelled,
+                clearSpeed: true,
+              ),
+            );
+            unawaited(_persistActiveQueue());
+            return;
+          }
+          if (multiOk) {
+            downloadedPath = expectedDestPath;
+          }
+        }
       }
 
-      final task = DownloadTask(
-        taskId: 'prog_${id}_$ts',
-        url: url,
-        filename: fileName,
-        directory: relativeDir,
-        baseDirectory: BaseDirectory.applicationSupport,
-        headers: headers,
-        updates: Updates.statusAndProgress,
-        retries: 3,
-        allowPause: true,
-      );
+      // Single-stream native iOS URLSession path (small files, non-Range servers, or background)
+      if (downloadedPath == null) {
+        var lastReceived = 0;
+        final task = DownloadTask(
+          taskId: 'prog_${id}_$ts',
+          url: url,
+          filename: fileName,
+          directory: relativeDir,
+          baseDirectory: BaseDirectory.applicationSupport,
+          headers: headers,
+          updates: Updates.statusAndProgress,
+          retries: 3,
+          allowPause: true,
+        );
 
-      final statusUpdate = await _runNativeBackgroundTask(
-        downloadId: id,
-        task: task,
-        onProgress: (prog) {
-          final clamped = prog.progress >= 0 ? prog.progress.clamp(0.0, 1.0) : 0.0;
-          final total = prog.hasExpectedFileSize ? prog.expectedFileSize : 0;
-          final received = total > 0 ? (total * clamped).round() : 0;
+        final statusUpdate = await _runNativeBackgroundTask(
+          downloadId: id,
+          task: task,
+          onProgress: (prog) {
+            final clamped =
+                prog.progress >= 0 ? prog.progress.clamp(0.0, 1.0) : 0.0;
+            final total = prog.hasExpectedFileSize ? prog.expectedFileSize : 0;
+            final received = total > 0 ? (total * clamped).round() : 0;
+            if (received > lastReceived) {
+              speedTracker.recordBytes(received - lastReceived);
+              lastReceived = received;
+            }
+            final nativeBps =
+                prog.hasNetworkSpeed ? prog.networkSpeed * 1024 * 1024 : 0.0;
+            final effectiveBps = speedTracker.bytesPerSecond > 0
+                ? speedTracker.bytesPerSecond
+                : nativeBps;
+            final eta = prog.hasTimeRemaining
+                ? prog.timeRemaining.inSeconds
+                : speedTracker.estimateEtaSeconds(
+                    receivedBytes: received,
+                    totalBytes: total,
+                  );
+            _updateItem(
+              id,
+              (old) => old.copyWith(
+                status: DownloadStatus.downloading,
+                progress: clamped,
+                receivedBytes: received,
+                totalBytes: total,
+                bytesPerSecond: effectiveBps,
+                etaSeconds: eta,
+              ),
+              throttleNotify: true,
+            );
+          },
+        );
+
+        if (_pausedIds.contains(id)) {
+          return;
+        }
+
+        if (cancelToken.isCancelled || statusUpdate.status == TaskStatus.canceled) {
           _updateItem(
             id,
             (old) => old.copyWith(
-              status: DownloadStatus.downloading,
-              progress: clamped,
-              receivedBytes: received,
-              totalBytes: total,
+              status: DownloadStatus.cancelled,
+              clearSpeed: true,
             ),
-            throttleNotify: true,
           );
-        },
-      );
+          unawaited(_persistActiveQueue());
+          return;
+        }
 
-      if (_pausedIds.contains(id)) {
-        return;
+        if (statusUpdate.status != TaskStatus.complete) {
+          trace.writeln('FINAL BG ERROR: ${statusUpdate.errorSummary}');
+          throw Exception(
+            statusUpdate.errorSummary ??
+                'HTTP ${statusUpdate.httpCode ?? 'error'} while downloading file.',
+          );
+        }
+
+        downloadedPath = await task.filePath();
       }
 
-      if (cancelToken.isCancelled || statusUpdate.status == TaskStatus.canceled) {
-        _updateItem(
-          id,
-          (old) => old.copyWith(status: DownloadStatus.cancelled),
-        );
-        unawaited(_persistActiveQueue());
-        return;
-      }
-
-      if (statusUpdate.status != TaskStatus.complete) {
-        trace.writeln('FINAL BG ERROR: ${statusUpdate.errorSummary}');
-        throw Exception(
-          statusUpdate.errorSummary ??
-              'HTTP ${statusUpdate.httpCode ?? 'error'} while downloading file.',
-        );
-      }
-
-      final downloadedPath = await task.filePath();
       var finalPath = downloadedPath;
 
       if (needsRemuxToMp4) {
@@ -1115,6 +1769,7 @@ class DownloadService extends ChangeNotifier {
           (old) => old.copyWith(
             status: DownloadStatus.muxing,
             progress: 0.98,
+            clearSpeed: true,
           ),
         );
         final mp4Path = p.join(videosDir.path, '$baseName.mp4');
@@ -1142,6 +1797,7 @@ class DownloadService extends ChangeNotifier {
           progress: 1.0,
           receivedBytes: fileSize,
           totalBytes: fileSize,
+          clearSpeed: true,
           filePath: finalPath,
         ),
       );
@@ -1154,6 +1810,7 @@ class DownloadService extends ChangeNotifier {
           id,
           (old) => old.copyWith(
             status: DownloadStatus.failed,
+            clearSpeed: true,
             errorMessage: e
                 .toString()
                 .replaceFirst('Exception: ', '')
@@ -1203,10 +1860,14 @@ class DownloadService extends ChangeNotifier {
     return keyBytes;
   }
 
-  /// Enqueues pending segments in a sliding window into native iOS URLSession
-  /// (so transfers continue while minimized), skips already-checkpointed
-  /// `.part` files on resume, tolerates rare 404/410 chunks, and stitches
-  /// segments in strict order with optional AES-128 decryption & fake TS strip.
+  /// Hybrid high-speed segment fetcher:
+  /// - Foreground: persistent Keep-Alive HTTP pool (8–10 parallel streaming
+  ///   workers with atomic `.tmp -> .part` writes, adaptive 429/503 backoff,
+  ///   and real-time speed updates).
+  /// - Background (minimized): automatically hands off segments to native iOS
+  ///   `URLSession` (`background_downloader`) so downloads continue smoothly.
+  /// Resumes from existing `.part` checkpoints, tolerates rare 404/410 chunks,
+  /// and stitches segments in a background isolate via [compute].
   Future<int> _downloadSegmentsBackground({
     required String downloadId,
     required List<_SegmentFetchTask> tasks,
@@ -1216,7 +1877,14 @@ class DownloadService extends ChangeNotifier {
     required String playlistUrl,
     required Map<String, String> headers,
     required CancelToken cancelToken,
-    required void Function(int completedDelta, int bytesDelta) onSegmentDone,
+    required void Function(
+      int completedDelta,
+      int bytesDelta, {
+      bool fromCheckpoint,
+      bool recordSpeed,
+    }) onSegmentDone,
+    void Function(int streamedBytesDelta)? onBytesStreamed,
+    int maxForegroundWorkers = _maxForegroundSegmentWorkers,
     bool stripFakeTsHeaders = false,
     StringBuffer? traceLog,
   }) async {
@@ -1235,7 +1903,12 @@ class DownloadService extends ChangeNotifier {
         final existingLen = partFile.lengthSync();
         if (existingLen > 0) {
           succeededCount++;
-          onSegmentDone(1, existingLen);
+          onSegmentDone(
+            1,
+            existingLen,
+            fromCheckpoint: true,
+            recordSpeed: false,
+          );
           continue;
         }
       }
@@ -1251,14 +1924,19 @@ class DownloadService extends ChangeNotifier {
     Future<void> runSingleSegment(_SegmentFetchTask task) async {
       final partFileName = '${prefix}_${task.index}.part';
       final partFilePath = p.join(workDir.path, partFileName);
+      final tmpFilePath = '$partFilePath.tmp';
       final headerFallbacks = _buildSegmentHeaderCandidates(
         headers,
         task.url,
         playlistUrl,
       );
 
-      _BgTaskOutcome? lastUpdate;
+      int? lastHttpCode;
+      String? lastErrorSummary;
+
       for (var attempt = 0; attempt < _maxSegmentRetries; attempt++) {
+        if (cancelToken.isCancelled || firstError != null) return;
+        await _respectRateLimit(cancelToken);
         if (cancelToken.isCancelled || firstError != null) return;
 
         final activeHeaders = Map<String, String>.from(
@@ -1270,6 +1948,123 @@ class DownloadService extends ChangeNotifier {
           activeHeaders['Range'] = task.rangeHeader!;
         }
 
+        // Foreground Fast Path: persistent Keep-Alive Dio stream -> atomic .part
+        if (!_isAppInBackground) {
+          IOSink? sink;
+          try {
+            final response = await _dio.get<ResponseBody>(
+              task.url,
+              cancelToken: cancelToken,
+              options: Options(
+                headers: activeHeaders,
+                responseType: ResponseType.stream,
+                validateStatus: (code) => code != null && code < 500,
+              ),
+            );
+            final status = response.statusCode ?? 0;
+            lastHttpCode = status;
+            if (status == 429 || status == 503) {
+              _triggerAdaptiveBackoff(attempt);
+              lastErrorSummary = 'HTTP $status (rate limited)';
+              traceLog?.writeln(
+                'Segment[$prefix#${task.index}] fg attempt=${attempt + 1} HTTP $status -> backoff',
+              );
+              continue;
+            }
+            if (status < 200 || status >= 300) {
+              lastErrorSummary = 'HTTP $status';
+              traceLog?.writeln(
+                'Segment[$prefix#${task.index}] fg attempt=${attempt + 1} ERROR: HTTP $status',
+              );
+              continue;
+            }
+
+            final body = response.data;
+            if (body == null) {
+              lastErrorSummary = 'Empty response body';
+              continue;
+            }
+
+            final tmpFile = File(tmpFilePath);
+            sink = tmpFile.openWrite();
+            var written = 0;
+            await for (final chunk in body.stream) {
+              if (cancelToken.isCancelled || firstError != null) {
+                break;
+              }
+              if (chunk.isNotEmpty) {
+                sink.add(chunk);
+                written += chunk.length;
+                onBytesStreamed?.call(chunk.length);
+              }
+            }
+            await sink.flush();
+            await sink.close();
+            sink = null;
+
+            if (cancelToken.isCancelled || firstError != null) {
+              if (tmpFile.existsSync()) {
+                try {
+                  tmpFile.deleteSync();
+                } catch (_) {}
+              }
+              return;
+            }
+
+            if (written > 0 && tmpFile.existsSync()) {
+              tmpFile.renameSync(partFilePath);
+              succeededCount++;
+              onSegmentDone(
+                1,
+                written,
+                fromCheckpoint: false,
+                recordSpeed: false,
+              );
+              return;
+            }
+            lastErrorSummary = 'Empty segment file';
+            traceLog?.writeln(
+              'Segment[$prefix#${task.index}] fg attempt=${attempt + 1} empty file',
+            );
+            continue;
+          } on DioException catch (e) {
+            if (CancelToken.isCancel(e)) return;
+            final status = e.response?.statusCode;
+            lastHttpCode = status;
+            lastErrorSummary = _formatDioError(e);
+            if (status == 429 || status == 503) {
+              _triggerAdaptiveBackoff(attempt);
+            }
+            traceLog?.writeln(
+              'Segment[$prefix#${task.index}] fg attempt=${attempt + 1} ERROR: $lastErrorSummary',
+            );
+          } catch (e) {
+            lastErrorSummary = e.toString();
+            traceLog?.writeln(
+              'Segment[$prefix#${task.index}] fg attempt=${attempt + 1} EXCEPTION: $e',
+            );
+          } finally {
+            if (sink != null) {
+              try {
+                await sink.close();
+              } catch (_) {}
+            }
+            final leftover = File(tmpFilePath);
+            if (leftover.existsSync()) {
+              try {
+                leftover.deleteSync();
+              } catch (_) {}
+            }
+          }
+
+          // If app transitioned to background during foreground error, immediately
+          // hand off this attempt to native URLSession below.
+          if (!_isAppInBackground) {
+            continue;
+          }
+        }
+
+        // Background Native Path: iOS URLSession (`background_downloader`)
         final bgTask = DownloadTask(
           taskId: 'seg_${downloadId}_${prefix}_${task.index}_a$attempt',
           url: task.url,
@@ -1286,7 +2081,8 @@ class DownloadService extends ChangeNotifier {
           downloadId: downloadId,
           task: bgTask,
         );
-        lastUpdate = update;
+        lastHttpCode = update.httpCode;
+        lastErrorSummary = update.errorSummary;
 
         if (cancelToken.isCancelled || update.status == TaskStatus.canceled) {
           return;
@@ -1297,39 +2093,44 @@ class DownloadService extends ChangeNotifier {
           final size = f.existsSync() ? f.lengthSync() : 0;
           if (size > 0) {
             succeededCount++;
-            onSegmentDone(1, size);
+            onSegmentDone(
+              1,
+              size,
+              fromCheckpoint: false,
+              recordSpeed: true,
+            );
             return;
           }
           traceLog?.writeln(
-            'Segment[$prefix#${task.index}] attempt=${attempt + 1} empty file',
+            'Segment[$prefix#${task.index}] bg attempt=${attempt + 1} empty file',
           );
           continue;
         }
 
+        if (update.httpCode == 429 || update.httpCode == 503) {
+          _triggerAdaptiveBackoff(attempt);
+        }
+
         traceLog?.writeln(
-          'Segment[$prefix#${task.index}] attempt=${attempt + 1} ERROR: ${update.errorSummary}',
+          'Segment[$prefix#${task.index}] bg attempt=${attempt + 1} ERROR: ${update.errorSummary}',
         );
       }
 
       if (cancelToken.isCancelled || firstError != null) return;
 
-      final code = lastUpdate?.httpCode;
-      final isMissing = (lastUpdate?.status == TaskStatus.notFound) ||
-          code == 404 ||
-          code == 410;
+      final isMissing = lastHttpCode == 404 || lastHttpCode == 410;
 
       if (isMissing && skippedCount < maxAllowedSkips) {
         skippedCount++;
         traceLog?.writeln(
           'Skipped missing segment[$prefix#${task.index}] ($skippedCount/$maxAllowedSkips allowed)',
         );
-        onSegmentDone(1, 0);
+        onSegmentDone(1, 0, fromCheckpoint: false, recordSpeed: false);
         return;
       }
 
       firstError ??= Exception(
-        lastUpdate?.errorSummary ??
-            'Failed to download segment #${task.index}.',
+        lastErrorSummary ?? 'Failed to download segment #${task.index}.',
       );
 
       // Cancel other remaining native tasks for this download immediately
@@ -1339,9 +2140,6 @@ class DownloadService extends ChangeNotifier {
       }
     }
 
-    // Sliding window of up to [_maxWindowedBgSegments] concurrent native
-    // URLSession tasks: avoids IPC/SQLite flood on 700+ segment playlists
-    // while keeping plenty of work queued in iOS background transfers.
     if (pendingTasks.isNotEmpty) {
       var cursor = 0;
       Future<void> windowWorker() async {
@@ -1353,9 +2151,12 @@ class DownloadService extends ChangeNotifier {
         }
       }
 
-      final workerCount = pendingTasks.length < _maxWindowedBgSegments
+      final desiredWorkers = _isAppInBackground
+          ? _maxWindowedBgSegments
+          : maxForegroundWorkers;
+      final workerCount = pendingTasks.length < desiredWorkers
           ? pendingTasks.length
-          : _maxWindowedBgSegments;
+          : desiredWorkers;
       await Future.wait(List.generate(workerCount, (_) => windowWorker()));
     }
 
@@ -1585,13 +2386,17 @@ class DownloadService extends ChangeNotifier {
 
       var completedSegments = 0;
       var totalReceivedBytes = 0;
+      final speedTracker = DownloadSpeedTracker();
 
-      void reportProgress(int segDelta, int bytesDelta) {
-        completedSegments += segDelta;
-        totalReceivedBytes += bytesDelta;
+      void pushSpeedProgress() {
         final progress = totalSegments > 0
             ? (completedSegments / totalSegments * 0.92).clamp(0.0, 0.92)
             : 0.0;
+        final eta = speedTracker.estimateEtaSeconds(
+          receivedBytes: totalReceivedBytes,
+          completedSegments: completedSegments,
+          totalSegments: totalSegments,
+        );
         _updateItem(
           id,
           (old) => old.copyWith(
@@ -1600,9 +2405,30 @@ class DownloadService extends ChangeNotifier {
             receivedBytes: totalReceivedBytes,
             completedSegments: completedSegments,
             totalSegments: totalSegments,
+            bytesPerSecond: speedTracker.bytesPerSecond,
+            etaSeconds: eta,
           ),
           throttleNotify: true,
         );
+      }
+
+      void reportStreamedBytes(int bytesDelta) {
+        speedTracker.recordBytes(bytesDelta);
+        pushSpeedProgress();
+      }
+
+      void reportProgress(
+        int segDelta,
+        int bytesDelta, {
+        bool fromCheckpoint = false,
+        bool recordSpeed = false,
+      }) {
+        completedSegments += segDelta;
+        totalReceivedBytes += bytesDelta;
+        if (!fromCheckpoint && recordSpeed && bytesDelta > 0) {
+          speedTracker.recordBytes(bytesDelta);
+        }
+        pushSpeedProgress();
         if (completedSegments % 15 == 0 || completedSegments == totalSegments) {
           unawaited(_persistActiveQueue());
         }
@@ -1615,49 +2441,62 @@ class DownloadService extends ChangeNotifier {
         videoIsFmp4 ? 'video.mp4' : 'video.ts',
       );
 
-      await _downloadSegmentsBackground(
-        downloadId: id,
-        tasks: videoTasks,
-        workDir: workDir,
-        prefix: 'v',
-        outputFilePath: tempVideoPath,
-        playlistUrl: effectiveVideoPlaylistUrl,
-        headers: effectiveHeaders,
-        cancelToken: cancelToken,
-        onSegmentDone: reportProgress,
-        stripFakeTsHeaders: !videoIsFmp4,
-        traceLog: trace,
-      );
-
+      final hasSeparateAudio = audioPlaylist != null && audioTasks.isNotEmpty;
       String? tempAudioPath;
       var audioIsTs = false;
-      if (audioPlaylist != null && audioTasks.isNotEmpty) {
+      final trackFutures = <Future<int>>[
+        _downloadSegmentsBackground(
+          downloadId: id,
+          tasks: videoTasks,
+          workDir: workDir,
+          prefix: 'v',
+          outputFilePath: tempVideoPath,
+          playlistUrl: effectiveVideoPlaylistUrl,
+          headers: effectiveHeaders,
+          cancelToken: cancelToken,
+          onSegmentDone: reportProgress,
+          onBytesStreamed: reportStreamedBytes,
+          maxForegroundWorkers: hasSeparateAudio ? 8 : _maxForegroundSegmentWorkers,
+          stripFakeTsHeaders: !videoIsFmp4,
+          traceLog: trace,
+        ),
+      ];
+
+      if (hasSeparateAudio) {
         final audioIsFmp4 = _isFmp4Playlist(audioPlaylist);
         audioIsTs = !audioIsFmp4;
         tempAudioPath = p.join(
           workDir.path,
           audioIsFmp4 ? 'audio.m4a' : 'audio.ts',
         );
-        await _downloadSegmentsBackground(
-          downloadId: id,
-          tasks: audioTasks,
-          workDir: workDir,
-          prefix: 'a',
-          outputFilePath: tempAudioPath,
-          playlistUrl: effectiveAudioUrl ?? effectiveVideoPlaylistUrl,
-          headers: effectiveHeaders,
-          cancelToken: cancelToken,
-          onSegmentDone: reportProgress,
-          stripFakeTsHeaders: !audioIsFmp4,
-          traceLog: trace,
+        trackFutures.add(
+          _downloadSegmentsBackground(
+            downloadId: id,
+            tasks: audioTasks,
+            workDir: workDir,
+            prefix: 'a',
+            outputFilePath: tempAudioPath,
+            playlistUrl: effectiveAudioUrl ?? effectiveVideoPlaylistUrl,
+            headers: effectiveHeaders,
+            cancelToken: cancelToken,
+            onSegmentDone: reportProgress,
+            onBytesStreamed: reportStreamedBytes,
+            maxForegroundWorkers: 3,
+            stripFakeTsHeaders: !audioIsFmp4,
+            traceLog: trace,
+          ),
         );
       }
+
+      // Download video and separate audio tracks concurrently!
+      await Future.wait(trackFutures);
 
       _updateItem(
         id,
         (old) => old.copyWith(
           status: DownloadStatus.muxing,
           progress: 0.95,
+          clearSpeed: true,
         ),
       );
 
@@ -1708,6 +2547,7 @@ class DownloadService extends ChangeNotifier {
           totalBytes: finalSize,
           completedSegments: totalSegments,
           totalSegments: totalSegments,
+          clearSpeed: true,
           filePath: finalPath,
         ),
       );
@@ -1721,13 +2561,17 @@ class DownloadService extends ChangeNotifier {
       if (CancelToken.isCancel(e)) {
         _updateItem(
           id,
-          (old) => old.copyWith(status: DownloadStatus.cancelled),
+          (old) => old.copyWith(
+            status: DownloadStatus.cancelled,
+            clearSpeed: true,
+          ),
         );
       } else {
         _updateItem(
           id,
           (old) => old.copyWith(
             status: DownloadStatus.failed,
+            clearSpeed: true,
             errorMessage: e.message ?? 'Failed to download HLS segments.',
             errorLog: trace.toString(),
           ),
@@ -1744,6 +2588,7 @@ class DownloadService extends ChangeNotifier {
           id,
           (old) => old.copyWith(
             status: DownloadStatus.failed,
+            clearSpeed: true,
             errorMessage: e
                 .toString()
                 .replaceFirst('Exception: ', '')
@@ -1865,13 +2710,17 @@ class DownloadService extends ChangeNotifier {
 
       var completedSegments = 0;
       var totalReceivedBytes = 0;
+      final speedTracker = DownloadSpeedTracker();
 
-      void reportProgress(int segDelta, int bytesDelta) {
-        completedSegments += segDelta;
-        totalReceivedBytes += bytesDelta;
+      void pushSpeedProgress() {
         final progress = totalSegments > 0
             ? (completedSegments / totalSegments * 0.92).clamp(0.0, 0.92)
             : 0.0;
+        final eta = speedTracker.estimateEtaSeconds(
+          receivedBytes: totalReceivedBytes,
+          completedSegments: completedSegments,
+          totalSegments: totalSegments,
+        );
         _updateItem(
           id,
           (old) => old.copyWith(
@@ -1880,9 +2729,30 @@ class DownloadService extends ChangeNotifier {
             receivedBytes: totalReceivedBytes,
             completedSegments: completedSegments,
             totalSegments: totalSegments,
+            bytesPerSecond: speedTracker.bytesPerSecond,
+            etaSeconds: eta,
           ),
           throttleNotify: true,
         );
+      }
+
+      void reportStreamedBytes(int bytesDelta) {
+        speedTracker.recordBytes(bytesDelta);
+        pushSpeedProgress();
+      }
+
+      void reportProgress(
+        int segDelta,
+        int bytesDelta, {
+        bool fromCheckpoint = false,
+        bool recordSpeed = false,
+      }) {
+        completedSegments += segDelta;
+        totalReceivedBytes += bytesDelta;
+        if (!fromCheckpoint && recordSpeed && bytesDelta > 0) {
+          speedTracker.recordBytes(bytesDelta);
+        }
+        pushSpeedProgress();
         if (completedSegments % 15 == 0 || completedSegments == totalSegments) {
           unawaited(_persistActiveQueue());
         }
@@ -1892,42 +2762,54 @@ class DownloadService extends ChangeNotifier {
       final videoExt = videoRep.mimeType.contains('webm') ? 'webm' : 'mp4';
       final tempVideoPath = p.join(workDir.path, 'dash_video.$videoExt');
 
-      await _downloadSegmentsBackground(
-        downloadId: id,
-        tasks: videoTasks,
-        workDir: workDir,
-        prefix: 'dv',
-        outputFilePath: tempVideoPath,
-        playlistUrl: manifestUrl,
-        headers: effectiveHeaders,
-        cancelToken: cancelToken,
-        onSegmentDone: reportProgress,
-        traceLog: trace,
-      );
-
+      final hasSeparateAudio = audioRep != null && audioTasks.isNotEmpty;
       String? tempAudioPath;
-      if (audioRep != null && audioTasks.isNotEmpty) {
-        final audioExt = audioRep.mimeType.contains('webm') ? 'webm' : 'm4a';
-        tempAudioPath = p.join(workDir.path, 'dash_audio.$audioExt');
-        await _downloadSegmentsBackground(
+      final trackFutures = <Future<int>>[
+        _downloadSegmentsBackground(
           downloadId: id,
-          tasks: audioTasks,
+          tasks: videoTasks,
           workDir: workDir,
-          prefix: 'da',
-          outputFilePath: tempAudioPath,
+          prefix: 'dv',
+          outputFilePath: tempVideoPath,
           playlistUrl: manifestUrl,
           headers: effectiveHeaders,
           cancelToken: cancelToken,
           onSegmentDone: reportProgress,
+          onBytesStreamed: reportStreamedBytes,
+          maxForegroundWorkers: hasSeparateAudio ? 8 : _maxForegroundSegmentWorkers,
           traceLog: trace,
+        ),
+      ];
+
+      if (hasSeparateAudio) {
+        final audioExt = audioRep.mimeType.contains('webm') ? 'webm' : 'm4a';
+        tempAudioPath = p.join(workDir.path, 'dash_audio.$audioExt');
+        trackFutures.add(
+          _downloadSegmentsBackground(
+            downloadId: id,
+            tasks: audioTasks,
+            workDir: workDir,
+            prefix: 'da',
+            outputFilePath: tempAudioPath,
+            playlistUrl: manifestUrl,
+            headers: effectiveHeaders,
+            cancelToken: cancelToken,
+            onSegmentDone: reportProgress,
+            onBytesStreamed: reportStreamedBytes,
+            maxForegroundWorkers: 3,
+            traceLog: trace,
+          ),
         );
       }
+
+      await Future.wait(trackFutures);
 
       _updateItem(
         id,
         (old) => old.copyWith(
           status: DownloadStatus.muxing,
           progress: 0.95,
+          clearSpeed: true,
         ),
       );
 
@@ -1972,6 +2854,7 @@ class DownloadService extends ChangeNotifier {
           totalBytes: finalSize,
           completedSegments: totalSegments,
           totalSegments: totalSegments,
+          clearSpeed: true,
           filePath: finalPath,
         ),
       );
@@ -1985,13 +2868,17 @@ class DownloadService extends ChangeNotifier {
       if (CancelToken.isCancel(e)) {
         _updateItem(
           id,
-          (old) => old.copyWith(status: DownloadStatus.cancelled),
+          (old) => old.copyWith(
+            status: DownloadStatus.cancelled,
+            clearSpeed: true,
+          ),
         );
       } else {
         _updateItem(
           id,
           (old) => old.copyWith(
             status: DownloadStatus.failed,
+            clearSpeed: true,
             errorMessage: e.message ?? 'Failed to download MPEG-DASH segments.',
             errorLog: trace.toString(),
           ),
@@ -2008,6 +2895,7 @@ class DownloadService extends ChangeNotifier {
           id,
           (old) => old.copyWith(
             status: DownloadStatus.failed,
+            clearSpeed: true,
             errorMessage: e
                 .toString()
                 .replaceFirst('Exception: ', '')
@@ -2050,12 +2938,90 @@ class DownloadService extends ChangeNotifier {
     _updateItem(
       id,
       (old) => old.isInProgress
-          ? old.copyWith(status: DownloadStatus.cancelled)
+          ? old.copyWith(status: DownloadStatus.cancelled, clearSpeed: true)
           : old,
     );
     unawaited(_persistActiveQueue());
     unawaited(_cleanupWorkDirById(id));
     unawaited(_syncWakelock());
+  }
+
+  Future<VaultFolder?> createFolder(String name) async {
+    final cleaned = name.trim();
+    if (cleaned.isEmpty) return null;
+    final folder = VaultFolder(
+      id: 'folder_${DateTime.now().millisecondsSinceEpoch}_${_folders.length}',
+      name: cleaned,
+      createdAt: DateTime.now(),
+    );
+    _folders.add(folder);
+    _folders.sort(
+      (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+    );
+    notifyListeners();
+    await _persistFolders();
+    return folder;
+  }
+
+  Future<void> renameFolder(String folderId, String newName) async {
+    final cleaned = newName.trim();
+    if (cleaned.isEmpty) return;
+    final idx = _folders.indexWhere((f) => f.id == folderId);
+    if (idx == -1) return;
+    _folders[idx] = _folders[idx].copyWith(name: cleaned);
+    _folders.sort(
+      (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+    );
+    notifyListeners();
+    await _persistFolders();
+  }
+
+  /// Deletes a folder and safely moves any files inside it back to the
+  /// Private Vault root so user files are never accidentally lost.
+  Future<void> deleteFolder(String folderId) async {
+    final removedCount = _folders.length;
+    _folders.removeWhere((f) => f.id == folderId);
+    if (_folders.length == removedCount) return;
+
+    var movedItems = false;
+    for (var i = 0; i < _items.length; i++) {
+      if (_items[i].folderId == folderId) {
+        _items[i] = _items[i].copyWith(clearFolder: true);
+        movedItems = true;
+      }
+    }
+    notifyListeners();
+    await _persistFolders();
+    if (movedItems) {
+      await _persistCompleted();
+    }
+  }
+
+  Future<void> moveItemToFolder(String itemId, String? folderId) =>
+      moveItemsToFolder([itemId], folderId);
+
+  Future<void> moveItemsToFolder(
+    Iterable<String> itemIds,
+    String? folderId,
+  ) async {
+    final targetIds = itemIds.toSet();
+    if (targetIds.isEmpty) return;
+    final validTarget = folderId != null && _folders.any((f) => f.id == folderId)
+        ? folderId
+        : null;
+
+    var changed = false;
+    for (var i = 0; i < _items.length; i++) {
+      if (targetIds.contains(_items[i].id) && _items[i].folderId != validTarget) {
+        _items[i] = validTarget == null
+            ? _items[i].copyWith(clearFolder: true)
+            : _items[i].copyWith(folderId: validTarget);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    notifyListeners();
+    await _persistCompleted();
   }
 
   Future<void> renameDownload(String id, String newTitle) async {

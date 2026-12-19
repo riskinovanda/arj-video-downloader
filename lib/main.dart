@@ -41,6 +41,9 @@ class _ArjVideoDownloaderAppState extends State<ArjVideoDownloaderApp>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _downloadService.onAppResumed();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _downloadService.onAppBackgrounded();
     }
   }
 

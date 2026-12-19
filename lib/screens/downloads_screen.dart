@@ -27,6 +27,28 @@ class DownloadsScreen extends StatelessWidget {
     return '${value.toStringAsFixed(1)} ${units[unitIdx]}';
   }
 
+  String _formatSpeed(double bytesPerSec) {
+    if (bytesPerSec <= 0) return '';
+    if (bytesPerSec < 1024) return '${bytesPerSec.round()} B/s';
+    if (bytesPerSec < 1024 * 1024) {
+      return '${(bytesPerSec / 1024).toStringAsFixed(0)} KB/s';
+    }
+    return '${(bytesPerSec / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+  }
+
+  String _formatEta(int? seconds) {
+    if (seconds == null || seconds <= 0) return '';
+    if (seconds < 60) return '~${seconds}s left';
+    final mins = seconds ~/ 60;
+    final remSec = seconds % 60;
+    if (mins < 60) {
+      return remSec > 0 ? '~${mins}m ${remSec}s left' : '~${mins}m left';
+    }
+    final hours = mins ~/ 60;
+    final remMins = mins % 60;
+    return '~${hours}h ${remMins}m left';
+  }
+
   String _buildFallbackLog(DownloadItem item) {
     if (item.errorLog != null && item.errorLog!.trim().isNotEmpty) {
       return item.errorLog!;
@@ -126,16 +148,23 @@ class DownloadsScreen extends StatelessWidget {
                   subtitle = 'Queued...';
                   break;
                 case DownloadStatus.downloading:
-                  if (item.totalSegments > 0) {
-                    subtitle =
-                        '$percent% • Segments ${item.completedSegments}/${item.totalSegments} (${_formatBytes(item.receivedBytes)})';
-                  } else if (item.totalBytes > 0) {
-                    subtitle =
-                        '$percent% • ${_formatBytes(item.receivedBytes)} / ${_formatBytes(item.totalBytes)}';
-                  } else {
-                    subtitle =
-                        'Downloading... ${_formatBytes(item.receivedBytes)}';
-                  }
+                  final speedStr = _formatSpeed(item.bytesPerSecond);
+                  final etaStr = _formatEta(item.etaSeconds);
+                  final parts = <String>[
+                    if (item.totalSegments > 0 || item.totalBytes > 0)
+                      '$percent%'
+                    else
+                      'Downloading...',
+                    if (speedStr.isNotEmpty) speedStr,
+                    if (etaStr.isNotEmpty) etaStr,
+                    if (item.totalSegments > 0)
+                      '${item.completedSegments}/${item.totalSegments} seg (${_formatBytes(item.receivedBytes)})'
+                    else if (item.totalBytes > 0)
+                      '${_formatBytes(item.receivedBytes)} / ${_formatBytes(item.totalBytes)}'
+                    else
+                      _formatBytes(item.receivedBytes),
+                  ];
+                  subtitle = parts.join(' • ');
                   break;
                 case DownloadStatus.paused:
                   if (item.totalSegments > 0) {

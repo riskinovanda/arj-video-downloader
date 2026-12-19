@@ -22,7 +22,10 @@ class DownloadItem {
   final int totalBytes;
   final int completedSegments;
   final int totalSegments;
+  final double bytesPerSecond;
+  final int? etaSeconds;
   final String? filePath;
+  final String? folderId;
   final String? errorMessage;
   final String? errorLog;
   final DateTime createdAt;
@@ -39,7 +42,10 @@ class DownloadItem {
     this.totalBytes = 0,
     this.completedSegments = 0,
     this.totalSegments = 0,
+    this.bytesPerSecond = 0.0,
+    this.etaSeconds,
     this.filePath,
+    this.folderId,
     this.errorMessage,
     this.errorLog,
     required this.createdAt,
@@ -62,7 +68,12 @@ class DownloadItem {
     int? totalBytes,
     int? completedSegments,
     int? totalSegments,
+    double? bytesPerSecond,
+    int? etaSeconds,
+    bool clearSpeed = false,
     String? filePath,
+    String? folderId,
+    bool clearFolder = false,
     String? errorMessage,
     String? errorLog,
   }) {
@@ -78,7 +89,11 @@ class DownloadItem {
       totalBytes: totalBytes ?? this.totalBytes,
       completedSegments: completedSegments ?? this.completedSegments,
       totalSegments: totalSegments ?? this.totalSegments,
+      bytesPerSecond:
+          clearSpeed ? 0.0 : (bytesPerSecond ?? this.bytesPerSecond),
+      etaSeconds: clearSpeed ? null : (etaSeconds ?? this.etaSeconds),
       filePath: filePath ?? this.filePath,
+      folderId: clearFolder ? null : (folderId ?? this.folderId),
       errorMessage: errorMessage,
       errorLog: errorLog ?? this.errorLog,
       createdAt: createdAt,
@@ -98,6 +113,7 @@ class DownloadItem {
         'completedSegments': completedSegments,
         'totalSegments': totalSegments,
         'filePath': filePath,
+        'folderId': folderId,
         'errorMessage': errorMessage,
         'errorLog': errorLog,
         'createdAt': createdAt.toIso8601String(),
@@ -123,6 +139,7 @@ class DownloadItem {
       completedSegments: (json['completedSegments'] as num?)?.toInt() ?? 0,
       totalSegments: (json['totalSegments'] as num?)?.toInt() ?? 0,
       filePath: json['filePath'] as String?,
+      folderId: json['folderId'] as String?,
       errorMessage: json['errorMessage'] as String?,
       errorLog: json['errorLog'] as String?,
       createdAt: DateTime.tryParse(json['createdAt'] as String? ?? '') ??
