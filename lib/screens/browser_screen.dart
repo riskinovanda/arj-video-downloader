@@ -18,7 +18,6 @@ import '../services/media_sniffer_script.dart';
 class _BrowserTab {
   final String id;
   final String initialUrl;
-  final int? initialWindowId;
   final MediaProbeService probeService = MediaProbeService();
   final List<DetectedMedia> detectedMedia = [];
   final Map<String, int> detectedIndexByUrl = {};
@@ -30,12 +29,10 @@ class _BrowserTab {
   bool canGoBack = false;
   bool canGoForward = false;
   bool isClosed = false;
-  bool isClosing = false;
 
   _BrowserTab({
     required this.id,
     required this.initialUrl,
-    this.initialWindowId,
   }) : url = initialUrl;
 
   void clearDetectedMedia() {
@@ -88,6 +85,10 @@ class BrowserScreenState extends State<BrowserScreen> {
   );
   final FocusNode _urlFocusNode = FocusNode();
 
+  /// Permanent pool of mounted WKWebView slots (never unmounted on tab close
+  /// to avoid iOS flutter_inappwebview WKWebView native disposal crashes).
+  final List<_BrowserTab> _allSlots = [];
+  final List<_BrowserTab> _recycledSlots = [];
   final List<_BrowserTab> _tabs = [];
   int _activeTabIndex = 0;
   int _tabCounter = 0;
@@ -95,6 +96,7 @@ class BrowserScreenState extends State<BrowserScreen> {
   bool _adBlockerEnabled = true;
   bool _safeSnifferMode = false;
   bool _blockExternalApps = true;
+  bool _isEditingUrl = false;
   bool _isInspectingManifest = false;
   String? _inspectingMediaUrl;
 
@@ -111,13 +113,15 @@ class BrowserScreenState extends State<BrowserScreen> {
   @override
   void initState() {
     super.initState();
-    _tabs.add(_createTab(url: _homeUrl));
+    final initialTab = _createSlot(url: _homeUrl);
+    _allSlots.add(initialTab);
+    _tabs.add(initialTab);
   }
 
   @override
   void dispose() {
-    for (final tab in _tabs) {
-      tab.loadProgressNotifier.dispose();
+    for (final slot in _allSlots) {
+      slot.loadProgressNotifier.dispose();
     }
     _urlController.dispose();
     _urlFocusNode.dispose();
@@ -134,15 +138,49 @@ class BrowserScreenState extends State<BrowserScreen> {
     } catch (_) {}
   }
 
-  _BrowserTab _createTab({
-    required String url,
-    int? windowId,
-  }) {
+  Future<void> _parkSlotToBlank(_BrowserTab slot) async {
+    final controller = slot.controller;
+    if (controller == null) return;
+    try {
+      await controller.evaluateJavascript(
+        source:
+            "window.stop(); document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.removeAttribute('src');m.load();}catch(e){}});",
+      );
+    } catch (_) {}
+    try {
+      await controller.stopLoading();
+    } catch (_) {}
+    try {
+      await controller.loadUrl(
+        urlRequest: URLRequest(url: WebUri('about:blank')),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _loadUrlSafe(
+    _BrowserTab tab,
+    String url, {
+    bool stopFirst = false,
+  }) async {
+    final controller = tab.controller;
+    if (controller == null) return;
+    if (stopFirst) {
+      try {
+        await controller.stopLoading();
+      } catch (_) {}
+    }
+    try {
+      await controller.loadUrl(
+        urlRequest: URLRequest(url: WebUri(url)),
+      );
+    } catch (_) {}
+  }
+
+  _BrowserTab _createSlot({required String url}) {
     _tabCounter++;
     return _BrowserTab(
-      id: 'tab_$_tabCounter',
+      id: 'slot_$_tabCounter',
       initialUrl: url,
-      initialWindowId: windowId,
     );
   }
 
@@ -153,20 +191,41 @@ class BrowserScreenState extends State<BrowserScreen> {
   void _openNewTab(
     String url, {
     bool switchToTab = true,
-    int? windowId,
   }) {
     final target = url.trim().isEmpty ? _homeUrl : url.trim();
-    final newTab = _createTab(url: target, windowId: windowId);
     if (switchToTab && _tabs.isNotEmpty) {
       unawaited(_pauseTabMedia(_activeTab));
     }
+
+    _BrowserTab tab;
+    var reused = false;
+    if (_recycledSlots.isNotEmpty) {
+      tab = _recycledSlots.removeLast();
+      reused = true;
+      tab.isClosed = false;
+      tab.clearDetectedMedia();
+      tab.url = target;
+      tab.title = Uri.tryParse(target)?.host ?? 'New Tab';
+      tab.canGoBack = false;
+      tab.canGoForward = false;
+      tab.loadProgressNotifier.value = 0.0;
+    } else {
+      tab = _createSlot(url: target);
+      _allSlots.add(tab);
+    }
+
     setState(() {
-      _tabs.add(newTab);
+      _tabs.add(tab);
       if (switchToTab) {
         _activeTabIndex = _tabs.length - 1;
-        _urlController.text = newTab.url;
+        _isEditingUrl = false;
+        _urlController.text = tab.url;
       }
     });
+
+    if (reused) {
+      unawaited(_loadUrlSafe(tab, target));
+    }
   }
 
   void _switchToTab(int index) {
@@ -176,6 +235,7 @@ class BrowserScreenState extends State<BrowserScreen> {
     }
     setState(() {
       _activeTabIndex = index;
+      _isEditingUrl = false;
       _urlController.text = _tabs[index].url;
     });
     FocusScope.of(context).unfocus();
@@ -199,124 +259,106 @@ class BrowserScreenState extends State<BrowserScreen> {
     return false;
   }
 
-  Future<void> _closeTab(int index, {VoidCallback? onUpdated}) async {
+  void _closeTab(int index, {VoidCallback? onUpdated}) {
     if (index < 0 || index >= _tabs.length) return;
     final tab = _tabs[index];
-    if (tab.isClosing) return;
 
-    // Never destroy the last remaining WKWebView; reset it safely to home instead.
+    // Never destroy the last remaining tab; reset it cleanly to home instead.
     if (_tabs.length == 1) {
       tab.loadProgressNotifier.value = 0.0;
       setState(() {
         tab.clearDetectedMedia();
         tab.url = _homeUrl;
         tab.title = 'New Tab';
+        tab.canGoBack = false;
+        tab.canGoForward = false;
+        _isEditingUrl = false;
         _urlController.text = _homeUrl;
       });
       onUpdated?.call();
-      try {
-        await tab.controller?.stopLoading();
-        await tab.controller?.loadUrl(
-          urlRequest: URLRequest(url: WebUri(_homeUrl)),
-        );
-      } catch (_) {}
+      unawaited(_loadUrlSafe(tab, _homeUrl, stopFirst: true));
       return;
     }
 
-    tab.isClosing = true;
+    // Recycle the WKWebView slot instead of unmounting it (100% crash-free on iOS).
     tab.isClosed = true;
+    tab.clearDetectedMedia();
+    tab.loadProgressNotifier.value = 0.0;
+    tab.canGoBack = false;
+    tab.canGoForward = false;
 
-    // Switch away from the closing tab before tearing down its WKWebView
-    if (index == _activeTabIndex) {
-      final fallbackIdx = index > 0 ? index - 1 : 1;
-      setState(() {
-        _activeTabIndex = fallbackIdx;
-        _urlController.text = _tabs[fallbackIdx].url;
-      });
-    } else {
-      setState(() {});
-    }
-    onUpdated?.call();
-
-    // Gracefully stop media, JS handlers, and network loading before unmounting
-    final controller = tab.controller;
-    tab.controller = null;
-    if (controller != null) {
-      try {
-        controller.removeJavaScriptHandler(
-          handlerName: MediaSnifferScript.handlerName,
-        );
-        controller.removeJavaScriptHandler(
-          handlerName: MediaSnifferScript.linkLongPressHandlerName,
-        );
-      } catch (_) {}
-      try {
-        await controller.evaluateJavascript(
-          source:
-              "window.stop(); document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.removeAttribute('src');m.load();}catch(e){}});",
-        );
-      } catch (_) {}
-      try {
-        await controller.stopLoading();
-      } catch (_) {}
-      try {
-        await controller.loadUrl(
-          urlRequest: URLRequest(url: WebUri('about:blank')),
-        );
-      } catch (_) {}
-      // Allow iOS WKWebView a brief frame to release AVPlayer/KVO observers safely
-      await Future<void>.delayed(const Duration(milliseconds: 150));
-    }
-
-    if (!mounted) return;
     setState(() {
-      final currentIdx = _tabs.indexOf(tab);
-      if (currentIdx != -1) {
-        if (_tabs.length == 1) {
-          tab.isClosed = false;
-          tab.isClosing = false;
-          tab.clearDetectedMedia();
-          tab.url = _homeUrl;
-          tab.title = 'New Tab';
-          _activeTabIndex = 0;
-          _urlController.text = _homeUrl;
-        } else {
-          _tabs.removeAt(currentIdx);
-          tab.loadProgressNotifier.dispose();
-          if (_activeTabIndex >= _tabs.length) {
-            _activeTabIndex = _tabs.length - 1;
-          } else if (currentIdx < _activeTabIndex) {
-            _activeTabIndex--;
-          }
-          _urlController.text = _activeTab.url;
-        }
+      _tabs.removeAt(index);
+      if (_activeTabIndex >= _tabs.length) {
+        _activeTabIndex = _tabs.length - 1;
+      } else if (index < _activeTabIndex) {
+        _activeTabIndex--;
       }
+      _isEditingUrl = false;
+      _urlController.text = _activeTab.url;
+    });
+
+    _recycledSlots.add(tab);
+    unawaited(_parkSlotToBlank(tab));
+    onUpdated?.call();
+  }
+
+  void _closeOtherTabs({VoidCallback? onUpdated}) {
+    if (_tabs.length <= 1) return;
+    final keepTab = _activeTab;
+    final others = _tabs.where((t) => t != keepTab).toList();
+    for (final tab in others) {
+      tab.isClosed = true;
+      tab.clearDetectedMedia();
+      tab.loadProgressNotifier.value = 0.0;
+      tab.canGoBack = false;
+      tab.canGoForward = false;
+      _recycledSlots.add(tab);
+      unawaited(_parkSlotToBlank(tab));
+    }
+    setState(() {
+      _tabs
+        ..clear()
+        ..add(keepTab);
+      _activeTabIndex = 0;
+      _isEditingUrl = false;
+      _urlController.text = keepTab.url;
     });
     onUpdated?.call();
   }
 
-  Future<void> _closeOtherTabs({VoidCallback? onUpdated}) async {
-    if (_tabs.length <= 1) return;
-    final keepTab = _activeTab;
-    final others = _tabs.where((t) => t != keepTab && !t.isClosing).toList();
+  void _closeAllTabs({VoidCallback? onUpdated}) {
+    final keepTab = _tabs.first;
+    final others = _tabs.skip(1).toList();
     for (final tab in others) {
-      if (!mounted) return;
-      final idx = _tabs.indexOf(tab);
-      if (idx != -1 && _tabs.length > 1) {
-        await _closeTab(idx, onUpdated: onUpdated);
-      }
+      tab.isClosed = true;
+      tab.clearDetectedMedia();
+      tab.loadProgressNotifier.value = 0.0;
+      tab.canGoBack = false;
+      tab.canGoForward = false;
+      _recycledSlots.add(tab);
+      unawaited(_parkSlotToBlank(tab));
     }
-  }
 
-  Future<void> _closeAllTabs({VoidCallback? onUpdated}) async {
-    final snapshot = List<_BrowserTab>.from(_tabs);
-    for (final tab in snapshot) {
-      if (!mounted) return;
-      final idx = _tabs.indexOf(tab);
-      if (idx != -1) {
-        await _closeTab(idx, onUpdated: onUpdated);
-      }
-    }
+    keepTab.isClosed = false;
+    keepTab.clearDetectedMedia();
+    keepTab.loadProgressNotifier.value = 0.0;
+    keepTab.url = _homeUrl;
+    keepTab.title = 'New Tab';
+    keepTab.canGoBack = false;
+    keepTab.canGoForward = false;
+
+    setState(() {
+      _tabs
+        ..clear()
+        ..add(keepTab);
+      _activeTabIndex = 0;
+      _isEditingUrl = false;
+      _urlController.text = _homeUrl;
+    });
+
+    unawaited(_loadUrlSafe(keepTab, _homeUrl, stopFirst: true));
+    onUpdated?.call();
   }
 
   List<ContentBlocker> _buildContentBlockers() {
@@ -387,7 +429,7 @@ class BrowserScreenState extends State<BrowserScreen> {
 
     final nextUa =
         nextMode ? _desktopSafariUserAgent : _mobileSafariUserAgent;
-    for (final tab in _tabs) {
+    for (final tab in _allSlots) {
       await tab.controller?.setSettings(
         settings: InAppWebViewSettings(
           userAgent: nextUa,
@@ -416,7 +458,7 @@ class BrowserScreenState extends State<BrowserScreen> {
     setState(() => _adBlockerEnabled = nextEnabled);
 
     final blockers = nextEnabled ? _buildContentBlockers() : <ContentBlocker>[];
-    for (final tab in _tabs) {
+    for (final tab in _allSlots) {
       await tab.controller?.setSettings(
         settings: InAppWebViewSettings(contentBlockers: blockers),
       );
@@ -442,7 +484,7 @@ class BrowserScreenState extends State<BrowserScreen> {
     setState(() => _safeSnifferMode = nextSafe);
 
     final updatedScript = _buildMainUserScript();
-    for (final tab in _tabs) {
+    for (final tab in _allSlots) {
       await tab.controller?.removeAllUserScripts();
       await tab.controller?.addUserScript(userScript: updatedScript);
     }
@@ -480,7 +522,7 @@ class BrowserScreenState extends State<BrowserScreen> {
   }
 
   Future<void> _copyCurrentUrl() async {
-    final text = _urlController.text.trim().isNotEmpty
+    final text = _isEditingUrl && _urlController.text.trim().isNotEmpty
         ? _urlController.text.trim()
         : _activeTab.url;
     if (text.isEmpty) return;
@@ -488,6 +530,7 @@ class BrowserScreenState extends State<BrowserScreen> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
+        behavior: SnackBarBehavior.floating,
         content: Text('URL copied'),
         duration: Duration(seconds: 2),
       ),
@@ -497,6 +540,60 @@ class BrowserScreenState extends State<BrowserScreen> {
   void _clearUrlBar() {
     _urlController.clear();
     _urlFocusNode.requestFocus();
+  }
+
+  void _openUrlEditor() {
+    setState(() {
+      _urlController.text = _activeTab.url;
+      _isEditingUrl = true;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_isEditingUrl) return;
+      _urlFocusNode.requestFocus();
+      _urlController.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: _urlController.text.length,
+      );
+    });
+  }
+
+  void _closeUrlEditor({bool restoreUrl = true}) {
+    _urlFocusNode.unfocus();
+    if (!mounted) return;
+    setState(() {
+      _isEditingUrl = false;
+      if (restoreUrl) {
+        _urlController.text = _activeTab.url;
+      }
+    });
+  }
+
+  void _submitUrlEdit(String raw) {
+    final cleaned = raw.replaceAll('\n', '').trim();
+    _closeUrlEditor(restoreUrl: false);
+    if (cleaned.isEmpty) {
+      _urlController.text = _activeTab.url;
+      return;
+    }
+    _navigateActiveTab(cleaned);
+  }
+
+  Future<void> _pasteAndGo() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final pasted = (data?.text ?? '').replaceAll('\n', '').trim();
+    if (!mounted) return;
+    if (pasted.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text('Clipboard is empty'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    _urlController.text = pasted;
+    _submitUrlEdit(pasted);
   }
 
   Future<void> _updateNavButtons(_BrowserTab tab) async {
@@ -855,20 +952,165 @@ class BrowserScreenState extends State<BrowserScreen> {
   ) async {
     final rawUri = createWindowAction.request.url;
     final targetUrl = rawUri?.toString() ?? '';
-    if (targetUrl.isNotEmpty && DetectedMedia.isAdOrNoiseUrl(targetUrl)) {
+    if (targetUrl.isEmpty) return false;
+    if (DetectedMedia.isAdOrNoiseUrl(targetUrl)) {
       return false;
     }
     if (_blockExternalApps && _isExternalAppUrl(rawUri)) {
       return false;
     }
+    if (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://')) {
+      return false;
+    }
 
     if (!mounted) return false;
-    _openNewTab(
-      targetUrl.isNotEmpty ? targetUrl : _homeUrl,
-      switchToTab: true,
-      windowId: createWindowAction.windowId,
+    // Open as an independent recycled/fresh tab (avoids iOS windowId parent-child crash)
+    _openNewTab(targetUrl, switchToTab: true);
+    return false;
+  }
+
+  String _formatFileSize(int bytes) {
+    if (bytes <= 0) return '';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    var value = bytes.toDouble();
+    var unitIdx = 0;
+    while (value >= 1024 && unitIdx < units.length - 1) {
+      value /= 1024;
+      unitIdx++;
+    }
+    return '${value.toStringAsFixed(1)} ${units[unitIdx]}';
+  }
+
+  Future<void> _handleDownloadStartRequest(
+    _BrowserTab tab,
+    DownloadStartRequest request,
+  ) async {
+    if (!mounted || tab.isClosed) return;
+    final url = request.url.toString().trim();
+    if (url.isEmpty) return;
+
+    final suggested = request.suggestedFilename?.trim();
+    final uri = Uri.tryParse(url);
+    final fallbackName = (uri != null && uri.pathSegments.isNotEmpty)
+        ? Uri.decodeComponent(uri.pathSegments.last)
+        : 'Downloaded File';
+    final displayName =
+        (suggested != null && suggested.isNotEmpty) ? suggested : fallbackName;
+    final int? sizeBytes = request.contentLength;
+    final sizeLabel = (sizeBytes != null && sizeBytes > 0)
+        ? _formatFileSize(sizeBytes)
+        : null;
+    final host = uri?.host ?? url;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) {
+        return AlertDialog(
+          title: const Text('Download File'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                displayName,
+                style: Theme.of(dialogCtx).textTheme.titleSmall,
+              ),
+              const SizedBox(height: 6),
+              Text(
+                [
+                  host,
+                  if (sizeLabel != null) sizeLabel,
+                  if (request.mimeType != null && request.mimeType!.isNotEmpty)
+                    request.mimeType!,
+                ].join(' • '),
+                style: Theme.of(dialogCtx).textTheme.bodySmall,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.of(dialogCtx).pop(true),
+              icon: const Icon(Icons.download, size: 18),
+              label: const Text('Download'),
+            ),
+          ],
+        );
+      },
     );
-    return true;
+
+    if (confirmed != true || !mounted) return;
+
+    final baseHeaders = _extractBaseHeaders(
+      tab: tab,
+      userAgent: request.userAgent,
+      pageUrl: tab.url,
+    );
+    final authHeaders = await _buildAuthHeadersForUrl(
+      tab,
+      url,
+      tab.url,
+      baseHeaders,
+    );
+
+    final detectedFmt = DetectedMedia.detectFormat(
+      suggested != null && suggested.isNotEmpty ? suggested : url,
+      mimeType: request.mimeType,
+    );
+    final effectiveFormat =
+        detectedFmt == MediaFormat.unknown ? MediaFormat.file : detectedFmt;
+
+    final media = DetectedMedia(
+      url: url,
+      format: effectiveFormat,
+      source: 'web-download',
+      pageTitle: displayName,
+      pageUrl: tab.url,
+      mimeType: request.mimeType,
+      contentLength: (sizeBytes != null && sizeBytes > 0) ? sizeBytes : null,
+      suggestedFilename: displayName,
+      detectedAt: DateTime.now(),
+      headers: authHeaders,
+    );
+
+    await widget.downloadService.startDownload(
+      media,
+      customTitle: displayName,
+    );
+
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 3),
+          content: Row(
+            children: [
+              Icon(
+                Icons.downloading,
+                color: Theme.of(context).colorScheme.onInverseSurface,
+                size: 18,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Download started: $displayName',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          action: SnackBarAction(
+            label: 'View',
+            onPressed: widget.onOpenDownloads,
+          ),
+        ),
+      );
   }
 
   Future<NavigationActionPolicy> _handleShouldOverrideUrlLoading(
@@ -1122,14 +1364,12 @@ class BrowserScreenState extends State<BrowserScreen> {
                         children: [
                           OutlinedButton.icon(
                             onPressed: _tabs.length > 1
-                                ? () => unawaited(
-                                      _closeOtherTabs(
-                                        onUpdated: () {
-                                          if (sheetCtx.mounted) {
-                                            setSheetState(() {});
-                                          }
-                                        },
-                                      ),
+                                ? () => _closeOtherTabs(
+                                      onUpdated: () {
+                                        if (sheetCtx.mounted) {
+                                          setSheetState(() {});
+                                        }
+                                      },
                                     )
                                 : null,
                             icon: const Icon(Icons.tab_unselected, size: 16),
@@ -1140,14 +1380,12 @@ class BrowserScreenState extends State<BrowserScreen> {
                           ),
                           const SizedBox(width: 8),
                           TextButton.icon(
-                            onPressed: () => unawaited(
-                              _closeAllTabs(
-                                onUpdated: () {
-                                  if (sheetCtx.mounted) {
-                                    setSheetState(() {});
-                                  }
-                                },
-                              ),
+                            onPressed: () => _closeAllTabs(
+                              onUpdated: () {
+                                if (sheetCtx.mounted) {
+                                  setSheetState(() {});
+                                }
+                              },
                             ),
                             icon: Icon(
                               Icons.clear_all,
@@ -1215,28 +1453,16 @@ class BrowserScreenState extends State<BrowserScreen> {
                               _switchToTab(index);
                             },
                             trailing: IconButton(
-                              icon: tab.isClosing
-                                  ? const SizedBox(
-                                      width: 16,
-                                      height: 16,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    )
-                                  : const Icon(Icons.close, size: 18),
+                              icon: const Icon(Icons.close, size: 18),
                               tooltip: 'Close Tab',
-                              onPressed: tab.isClosing
-                                  ? null
-                                  : () => unawaited(
-                                        _closeTab(
-                                          index,
-                                          onUpdated: () {
-                                            if (sheetCtx.mounted) {
-                                              setSheetState(() {});
-                                            }
-                                          },
-                                        ),
-                                      ),
+                              onPressed: () => _closeTab(
+                                index,
+                                onUpdated: () {
+                                  if (sheetCtx.mounted) {
+                                    setSheetState(() {});
+                                  }
+                                },
+                              ),
                             ),
                           );
                         },
@@ -1862,14 +2088,12 @@ class BrowserScreenState extends State<BrowserScreen> {
   Widget _buildTabWebView(_BrowserTab tab) {
     return InAppWebView(
       key: ValueKey<String>(tab.id),
-      windowId: tab.initialWindowId,
-      initialUrlRequest: tab.initialWindowId == null
-          ? URLRequest(url: WebUri(tab.initialUrl))
-          : null,
+      initialUrlRequest: URLRequest(url: WebUri(tab.initialUrl)),
       initialUserScripts: _buildUserScripts(),
       initialSettings: InAppWebViewSettings(
         javaScriptEnabled: true,
         useOnLoadResource: true,
+        useOnDownloadStart: true,
         useShouldOverrideUrlLoading: true,
         javaScriptCanOpenWindowsAutomatically: true,
         supportMultipleWindows: true,
@@ -1900,17 +2124,28 @@ class BrowserScreenState extends State<BrowserScreen> {
         );
       },
       onLoadResource: (_, resource) => _handleNativeResourceLoaded(tab, resource),
+      onDownloadStartRequest: (_, request) =>
+          _handleDownloadStartRequest(tab, request),
       shouldOverrideUrlLoading: (_, action) =>
           _handleShouldOverrideUrlLoading(tab, action),
       onCreateWindow: _handleCreateWindow,
       onCloseWindow: (_) {
         final idx = _tabs.indexOf(tab);
-        if (idx != -1) unawaited(_closeTab(idx));
+        if (idx != -1) _closeTab(idx);
       },
       onLoadStart: (controller, url) {
         if (!mounted || tab.isClosed) return;
         final newUrl = url?.toString() ?? '';
-        if (newUrl == 'about:blank') return;
+        if (newUrl == 'about:blank') {
+          unawaited(() async {
+            try {
+              if (await controller.canGoForward()) {
+                await controller.goForward();
+              }
+            } catch (_) {}
+          }());
+          return;
+        }
         setState(() {
           if (newUrl.isNotEmpty) {
             final prevHost = Uri.tryParse(tab.url)?.host;
@@ -1919,7 +2154,7 @@ class BrowserScreenState extends State<BrowserScreen> {
             if (newHost != null && newHost.isNotEmpty && newHost != prevHost) {
               tab.title = newHost;
             }
-            if (tab == _activeTab) {
+            if (tab == _activeTab && !_isEditingUrl) {
               _urlController.text = newUrl;
             }
           }
@@ -1948,7 +2183,7 @@ class BrowserScreenState extends State<BrowserScreen> {
           if (title.isNotEmpty) tab.title = title;
           if (url != null) {
             tab.url = stoppedUrl;
-            if (tab == _activeTab) {
+            if (tab == _activeTab && !_isEditingUrl) {
               _urlController.text = tab.url;
             }
           }
@@ -1971,136 +2206,253 @@ class BrowserScreenState extends State<BrowserScreen> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final tab = _activeTab;
-    final detectedCount = tab.detectedMedia.length;
-
-    return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
-              child: Row(
-                children: [
-                  IconButton(
-                    icon: const Icon(Icons.arrow_back_ios_new, size: 18),
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(
-                      minWidth: 32,
-                      minHeight: 36,
-                    ),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: tab.canGoBack
-                        ? () => tab.controller?.goBack()
-                        : null,
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.arrow_forward_ios, size: 18),
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(
-                      minWidth: 32,
-                      minHeight: 36,
-                    ),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: tab.canGoForward
-                        ? () => tab.controller?.goForward()
-                        : null,
-                  ),
-                  Expanded(
-                    child: ListenableBuilder(
-                      listenable: Listenable.merge([
-                        widget.bookmarkService,
-                        _urlController,
-                      ]),
-                      builder: (context, _) {
-                        final isSaved =
-                            widget.bookmarkService.isBookmarked(tab.url);
-                        final hasText = _urlController.text.isNotEmpty;
-                        return TextField(
-                          controller: _urlController,
-                          focusNode: _urlFocusNode,
-                          keyboardType: TextInputType.url,
-                          textInputAction: TextInputAction.go,
-                          onSubmitted: _navigateActiveTab,
-                          decoration: InputDecoration(
-                            hintText: 'Search or enter URL...',
-                            isDense: true,
-                            contentPadding: const EdgeInsets.fromLTRB(
-                              12,
-                              8,
-                              4,
-                              8,
-                            ),
-                            suffixIconConstraints: const BoxConstraints(
-                              minHeight: 32,
-                              minWidth: 28,
-                            ),
-                            suffixIcon: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (hasText)
-                                  IconButton(
-                                    icon: const Icon(Icons.close, size: 17),
-                                    padding: EdgeInsets.zero,
-                                    constraints: const BoxConstraints(
-                                      minWidth: 28,
-                                      minHeight: 32,
-                                    ),
-                                    tooltip: 'Clear URL',
-                                    onPressed: _clearUrlBar,
-                                  ),
-                                IconButton(
-                                  icon: const Icon(
-                                    Icons.copy_outlined,
-                                    size: 17,
-                                  ),
-                                  padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints(
-                                    minWidth: 28,
-                                    minHeight: 32,
-                                  ),
-                                  tooltip: 'Copy URL',
-                                  onPressed: _copyCurrentUrl,
-                                ),
-                                IconButton(
-                                  icon: Icon(
-                                    isSaved ? Icons.star : Icons.star_border,
-                                    size: 18,
-                                    color: isSaved ? Colors.amber : null,
-                                  ),
-                                  padding: const EdgeInsets.only(right: 4),
-                                  constraints: const BoxConstraints(
-                                    minWidth: 30,
-                                    minHeight: 32,
-                                  ),
-                                  tooltip: isSaved
-                                      ? 'Remove Bookmark'
-                                      : 'Add Bookmark',
-                                  onPressed: _toggleCurrentBookmark,
-                                ),
-                              ],
-                            ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(24),
+  Widget _buildUrlEditorBar(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+      decoration: BoxDecoration(
+        color: colorScheme.surfaceContainerLow,
+        border: Border(
+          bottom: BorderSide(color: colorScheme.outlineVariant, width: 0.8),
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            controller: _urlController,
+            focusNode: _urlFocusNode,
+            minLines: 2,
+            maxLines: 4,
+            keyboardType: TextInputType.url,
+            textInputAction: TextInputAction.go,
+            autocorrect: false,
+            enableSuggestions: false,
+            onSubmitted: _submitUrlEdit,
+            style: Theme.of(context).textTheme.bodyMedium,
+            decoration: InputDecoration(
+              hintText: 'Search or enter URL...',
+              filled: true,
+              fillColor: colorScheme.surfaceContainerHighest,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 10,
+              ),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+                borderSide: BorderSide(color: colorScheme.outlineVariant),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(14),
+                borderSide: BorderSide(color: colorScheme.primary, width: 1.5),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: ListenableBuilder(
+                    listenable: _urlController,
+                    builder: (_, __) {
+                      final hasText = _urlController.text.isNotEmpty;
+                      return Row(
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: hasText ? _clearUrlBar : null,
+                            icon: const Icon(Icons.close, size: 15),
+                            label: const Text('Clear'),
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                              textStyle: const TextStyle(fontSize: 12),
                             ),
                           ),
-                        );
-                      },
-                    ),
+                          const SizedBox(width: 6),
+                          OutlinedButton.icon(
+                            onPressed: hasText ? _copyCurrentUrl : null,
+                            icon: const Icon(Icons.copy_outlined, size: 15),
+                            label: const Text('Copy'),
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                              textStyle: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          OutlinedButton.icon(
+                            onPressed: _pasteAndGo,
+                            icon: const Icon(Icons.content_paste, size: 15),
+                            label: const Text('Paste & Go'),
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                              textStyle: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
                   ),
-                  const SizedBox(width: 4),
-                  InkWell(
-                    onTap: _showTabsSheet,
-                    borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              const SizedBox(width: 6),
+              TextButton(
+                onPressed: _closeUrlEditor,
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                ),
+                child: const Text('Cancel'),
+              ),
+              const SizedBox(width: 4),
+              FilledButton(
+                onPressed: () => _submitUrlEdit(_urlController.text),
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                ),
+                child: const Text('Go'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBrowsingTopBar(BuildContext context, _BrowserTab tab) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final isSecure = tab.url.startsWith('https://');
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 6, 10, 2),
+          child: Material(
+            color: colorScheme.surfaceContainerHighest,
+            borderRadius: BorderRadius.circular(22),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: _openUrlEditor,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+                child: Row(
+                  children: [
+                    Icon(
+                      isSecure ? Icons.lock_outline : Icons.public,
+                      size: 16,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        tab.url,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodyMedium,
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.refresh, size: 18),
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 32,
+                        minHeight: 32,
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      tooltip: 'Reload',
+                      onPressed: () => tab.controller?.reload(),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceAround,
+            children: [
+              IconButton(
+                icon: const Icon(Icons.arrow_back_ios_new, size: 18),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 38, minHeight: 36),
+                visualDensity: VisualDensity.compact,
+                tooltip: 'Back',
+                onPressed: tab.canGoBack ? () => tab.controller?.goBack() : null,
+              ),
+              IconButton(
+                icon: const Icon(Icons.arrow_forward_ios, size: 18),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 38, minHeight: 36),
+                visualDensity: VisualDensity.compact,
+                tooltip: 'Forward',
+                onPressed:
+                    tab.canGoForward ? () => tab.controller?.goForward() : null,
+              ),
+              IconButton(
+                icon: const Icon(Icons.copy_outlined, size: 19),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 38, minHeight: 36),
+                visualDensity: VisualDensity.compact,
+                tooltip: 'Copy URL',
+                onPressed: _copyCurrentUrl,
+              ),
+              ListenableBuilder(
+                listenable: widget.bookmarkService,
+                builder: (_, __) {
+                  final isSaved = widget.bookmarkService.isBookmarked(tab.url);
+                  return IconButton(
+                    icon: Icon(
+                      isSaved ? Icons.star : Icons.star_border,
+                      size: 20,
+                      color: isSaved ? Colors.amber : null,
+                    ),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 38,
+                      minHeight: 36,
+                    ),
+                    visualDensity: VisualDensity.compact,
+                    tooltip: isSaved ? 'Remove Bookmark' : 'Add Bookmark',
+                    onPressed: _toggleCurrentBookmark,
+                  );
+                },
+              ),
+              Tooltip(
+                message: 'Tabs',
+                child: InkWell(
+                  onTap: _showTabsSheet,
+                  borderRadius: BorderRadius.circular(8),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 4,
+                    ),
                     child: Container(
-                      width: 28,
-                      height: 28,
+                      width: 26,
+                      height: 26,
                       alignment: Alignment.center,
                       decoration: BoxDecoration(
                         border: Border.all(
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                          color: colorScheme.onSurfaceVariant,
                           width: 1.8,
                         ),
                         borderRadius: BorderRadius.circular(6),
@@ -2114,171 +2466,191 @@ class BrowserScreenState extends State<BrowserScreen> {
                       ),
                     ),
                   ),
-                  PopupMenuButton<String>(
-                    icon: const Icon(Icons.more_vert, size: 20),
-                    onSelected: (value) async {
-                      if (value == 'new_tab') {
-                        _openNewTab(_homeUrl, switchToTab: true);
-                      } else if (value == 'copy_url') {
-                        await _copyCurrentUrl();
-                      } else if (value == 'bookmarks') {
-                        _showBookmarksSheet();
-                      } else if (value == 'history') {
-                        _showHistorySheet();
-                      } else if (value == 'desktop') {
-                        await _toggleDesktopMode();
-                      } else if (value == 'adblocker') {
-                        await _toggleAdBlocker();
-                      } else if (value == 'block_apps') {
-                        setState(() => _blockExternalApps = !_blockExternalApps);
-                        if (!mounted) return;
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            behavior: SnackBarBehavior.floating,
-                            content: Text(
-                              _blockExternalApps
-                                  ? 'External app redirects blocked'
-                                  : 'External app redirects allowed',
-                            ),
-                            duration: const Duration(seconds: 2),
-                          ),
-                        );
-                      } else if (value == 'safe_sniffer') {
-                        await _toggleSafeSnifferMode();
-                      } else if (value == 'reload') {
-                        await tab.controller?.reload();
-                      }
-                    },
-                    itemBuilder: (_) => [
-                      const PopupMenuItem(
-                        value: 'new_tab',
-                        child: Row(
-                          children: [
-                            Icon(Icons.add_box_outlined, size: 20),
-                            SizedBox(width: 10),
-                            Text('New Tab'),
-                          ],
+                ),
+              ),
+              PopupMenuButton<String>(
+                icon: const Icon(Icons.more_vert, size: 20),
+                padding: EdgeInsets.zero,
+                onSelected: (value) async {
+                  if (value == 'new_tab') {
+                    _openNewTab(_homeUrl, switchToTab: true);
+                  } else if (value == 'copy_url') {
+                    await _copyCurrentUrl();
+                  } else if (value == 'bookmarks') {
+                    _showBookmarksSheet();
+                  } else if (value == 'history') {
+                    _showHistorySheet();
+                  } else if (value == 'desktop') {
+                    await _toggleDesktopMode();
+                  } else if (value == 'adblocker') {
+                    await _toggleAdBlocker();
+                  } else if (value == 'block_apps') {
+                    setState(() => _blockExternalApps = !_blockExternalApps);
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        behavior: SnackBarBehavior.floating,
+                        content: Text(
+                          _blockExternalApps
+                              ? 'External app redirects blocked'
+                              : 'External app redirects allowed',
                         ),
+                        duration: const Duration(seconds: 2),
                       ),
-                      const PopupMenuItem(
-                        value: 'copy_url',
-                        child: Row(
-                          children: [
-                            Icon(Icons.copy_outlined, size: 20),
-                            SizedBox(width: 10),
-                            Text('Copy URL'),
-                          ],
+                    );
+                  } else if (value == 'safe_sniffer') {
+                    await _toggleSafeSnifferMode();
+                  } else if (value == 'reload') {
+                    await tab.controller?.reload();
+                  }
+                },
+                itemBuilder: (_) => [
+                  const PopupMenuItem(
+                    value: 'new_tab',
+                    child: Row(
+                      children: [
+                        Icon(Icons.add_box_outlined, size: 20),
+                        SizedBox(width: 10),
+                        Text('New Tab'),
+                      ],
+                    ),
+                  ),
+                  const PopupMenuItem(
+                    value: 'copy_url',
+                    child: Row(
+                      children: [
+                        Icon(Icons.copy_outlined, size: 20),
+                        SizedBox(width: 10),
+                        Text('Copy URL'),
+                      ],
+                    ),
+                  ),
+                  const PopupMenuItem(
+                    value: 'bookmarks',
+                    child: Row(
+                      children: [
+                        Icon(Icons.bookmarks_outlined, size: 20),
+                        SizedBox(width: 10),
+                        Text('Bookmarks'),
+                      ],
+                    ),
+                  ),
+                  const PopupMenuItem(
+                    value: 'history',
+                    child: Row(
+                      children: [
+                        Icon(Icons.history, size: 20),
+                        SizedBox(width: 10),
+                        Text('History'),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'desktop',
+                    child: Row(
+                      children: [
+                        Icon(
+                          _isDesktopMode
+                              ? Icons.smartphone
+                              : Icons.desktop_mac,
+                          size: 20,
                         ),
-                      ),
-                      const PopupMenuItem(
-                        value: 'bookmarks',
-                        child: Row(
-                          children: [
-                            Icon(Icons.bookmarks_outlined, size: 20),
-                            SizedBox(width: 10),
-                            Text('Bookmarks'),
-                          ],
+                        const SizedBox(width: 10),
+                        Text(
+                          _isDesktopMode ? 'Mobile Mode' : 'Desktop Mode',
                         ),
-                      ),
-                      const PopupMenuItem(
-                        value: 'history',
-                        child: Row(
-                          children: [
-                            Icon(Icons.history, size: 20),
-                            SizedBox(width: 10),
-                            Text('History'),
-                          ],
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'adblocker',
+                    child: Row(
+                      children: [
+                        Icon(
+                          _adBlockerEnabled
+                              ? Icons.shield
+                              : Icons.shield_outlined,
+                          size: 20,
                         ),
-                      ),
-                      PopupMenuItem(
-                        value: 'desktop',
-                        child: Row(
-                          children: [
-                            Icon(
-                              _isDesktopMode
-                                  ? Icons.smartphone
-                                  : Icons.desktop_mac,
-                              size: 20,
-                            ),
-                            const SizedBox(width: 10),
-                            Text(
-                              _isDesktopMode ? 'Mobile Mode' : 'Desktop Mode',
-                            ),
-                          ],
+                        const SizedBox(width: 10),
+                        Text(
+                          _adBlockerEnabled
+                              ? 'Ad-Blocker: ON'
+                              : 'Ad-Blocker: OFF',
                         ),
-                      ),
-                      PopupMenuItem(
-                        value: 'adblocker',
-                        child: Row(
-                          children: [
-                            Icon(
-                              _adBlockerEnabled
-                                  ? Icons.shield
-                                  : Icons.shield_outlined,
-                              size: 20,
-                            ),
-                            const SizedBox(width: 10),
-                            Text(
-                              _adBlockerEnabled
-                                  ? 'Ad-Blocker: ON'
-                                  : 'Ad-Blocker: OFF',
-                            ),
-                          ],
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'block_apps',
+                    child: Row(
+                      children: [
+                        Icon(
+                          _blockExternalApps
+                              ? Icons.app_blocking
+                              : Icons.open_in_browser,
+                          size: 20,
                         ),
-                      ),
-                      PopupMenuItem(
-                        value: 'block_apps',
-                        child: Row(
-                          children: [
-                            Icon(
-                              _blockExternalApps
-                                  ? Icons.app_blocking
-                                  : Icons.open_in_browser,
-                              size: 20,
-                            ),
-                            const SizedBox(width: 10),
-                            Text(
-                              _blockExternalApps
-                                  ? 'Block App Jumps: ON'
-                                  : 'Block App Jumps: OFF',
-                            ),
-                          ],
+                        const SizedBox(width: 10),
+                        Text(
+                          _blockExternalApps
+                              ? 'Block App Jumps: ON'
+                              : 'Block App Jumps: OFF',
                         ),
-                      ),
-                      PopupMenuItem(
-                        value: 'safe_sniffer',
-                        child: Row(
-                          children: [
-                            Icon(
-                              _safeSnifferMode
-                                  ? Icons.verified_user
-                                  : Icons.radar,
-                              size: 20,
-                            ),
-                            const SizedBox(width: 10),
-                            Text(
-                              _safeSnifferMode
-                                  ? 'Safe Sniffer: ON'
-                                  : 'Safe Sniffer: OFF',
-                            ),
-                          ],
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'safe_sniffer',
+                    child: Row(
+                      children: [
+                        Icon(
+                          _safeSnifferMode
+                              ? Icons.verified_user
+                              : Icons.radar,
+                          size: 20,
                         ),
-                      ),
-                      const PopupMenuItem(
-                        value: 'reload',
-                        child: Row(
-                          children: [
-                            Icon(Icons.refresh, size: 20),
-                            SizedBox(width: 10),
-                            Text('Reload'),
-                          ],
+                        const SizedBox(width: 10),
+                        Text(
+                          _safeSnifferMode
+                              ? 'Safe Sniffer: ON'
+                              : 'Safe Sniffer: OFF',
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
+                  ),
+                  const PopupMenuItem(
+                    value: 'reload',
+                    child: Row(
+                      children: [
+                        Icon(Icons.refresh, size: 20),
+                        SizedBox(width: 10),
+                        Text('Reload'),
+                      ],
+                    ),
                   ),
                 ],
               ),
-            ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tab = _activeTab;
+    final detectedCount = tab.detectedMedia.length;
+
+    return Scaffold(
+      body: SafeArea(
+        child: Column(
+          children: [
+            if (_isEditingUrl)
+              _buildUrlEditorBar(context)
+            else
+              _buildBrowsingTopBar(context, tab),
             ValueListenableBuilder<double>(
               valueListenable: tab.loadProgressNotifier,
               builder: (_, progress, __) {
@@ -2289,9 +2661,15 @@ class BrowserScreenState extends State<BrowserScreen> {
               },
             ),
             Expanded(
-              child: IndexedStack(
-                index: _activeTabIndex.clamp(0, _tabs.length - 1),
-                children: _tabs.map(_buildTabWebView).toList(),
+              child: Stack(
+                children: _allSlots.map((slot) {
+                  final isActive = slot == tab && !slot.isClosed;
+                  return Offstage(
+                    key: ValueKey<String>('offstage_${slot.id}'),
+                    offstage: !isActive,
+                    child: _buildTabWebView(slot),
+                  );
+                }).toList(),
               ),
             ),
           ],

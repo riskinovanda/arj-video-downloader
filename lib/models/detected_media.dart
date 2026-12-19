@@ -3,6 +3,7 @@ enum MediaFormat {
   webm,
   hls,
   dash,
+  file,
   unknown,
 }
 
@@ -15,6 +16,7 @@ class DetectedMedia {
   final String? mimeType;
   final int? contentLength;
   final String? manifestBody;
+  final String? suggestedFilename;
   final DateTime detectedAt;
   final Map<String, String> headers;
 
@@ -27,6 +29,7 @@ class DetectedMedia {
     this.mimeType,
     this.contentLength,
     this.manifestBody,
+    this.suggestedFilename,
     required this.detectedAt,
     this.headers = const {},
   });
@@ -111,12 +114,18 @@ class DetectedMedia {
         return 'HLS';
       case MediaFormat.dash:
         return 'DASH';
+      case MediaFormat.file:
+        return 'FILE';
       case MediaFormat.unknown:
         return 'VIDEO';
     }
   }
 
   String get displayTitle {
+    final suggested = suggestedFilename?.trim() ?? '';
+    if (suggested.isNotEmpty) {
+      return suggested;
+    }
     final cleanedTitle = pageTitle.trim();
     if (cleanedTitle.isNotEmpty) {
       return cleanedTitle;
@@ -182,6 +191,7 @@ class DetectedMedia {
           ? contentLength
           : other.contentLength,
       manifestBody: effectiveManifestBody,
+      suggestedFilename: suggestedFilename ?? other.suggestedFilename,
       detectedAt: detectedAt,
       headers: mergedHeaders,
     );
@@ -194,6 +204,7 @@ class DetectedMedia {
     String? mimeType,
     String? pageTitle,
     String? manifestBody,
+    String? suggestedFilename,
   }) {
     return DetectedMedia(
       url: url,
@@ -204,6 +215,7 @@ class DetectedMedia {
       mimeType: mimeType ?? this.mimeType,
       contentLength: contentLength ?? this.contentLength,
       manifestBody: manifestBody ?? this.manifestBody,
+      suggestedFilename: suggestedFilename ?? this.suggestedFilename,
       detectedAt: detectedAt,
       headers: headers ?? this.headers,
     );

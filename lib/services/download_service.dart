@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:isolate';
 
 import 'package:background_downloader/background_downloader.dart';
 import 'package:dio/dio.dart';
@@ -42,6 +41,7 @@ class _DownloadRequestSpec {
         'pageTitle': media.pageTitle,
         'pageUrl': media.pageUrl,
         'mimeType': media.mimeType,
+        'suggestedFilename': media.suggestedFilename,
         'headers': media.headers,
         'customTitle': customTitle,
         'overrideUrl': overrideUrl,
@@ -69,6 +69,7 @@ class _DownloadRequestSpec {
       pageTitle: json['pageTitle'] as String? ?? '',
       pageUrl: json['pageUrl'] as String? ?? '',
       mimeType: json['mimeType'] as String?,
+      suggestedFilename: json['suggestedFilename'] as String?,
       manifestBody: json['manifestBody'] as String?,
       detectedAt: DateTime.now(),
       headers: headers,
@@ -107,16 +108,52 @@ class _StitchPartSpec {
   });
 }
 
-/// Top-level isolate worker: decrypts AES-128 segments, strips fake image
-/// headers, stitches parts sequentially to disk with constant low RAM, and
-/// cleans up `.part` files — keeping the main Flutter UI thread at 60 FPS.
-int _stitchPartsWorker(
-  ({
-    List<_StitchPartSpec> parts,
-    String outputFilePath,
-    bool stripFakeTsHeaders,
-  }) args,
-) {
+class _StitchJobArgs {
+  final List<_StitchPartSpec> parts;
+  final String outputFilePath;
+  final bool stripFakeTsHeaders;
+
+  const _StitchJobArgs({
+    required this.parts,
+    required this.outputFilePath,
+    required this.stripFakeTsHeaders,
+  });
+}
+
+/// Top-level helper to strip disguised image/junk headers (PNG/GIF/JPEG/WebP)
+/// that obfuscated embed players prepend before valid 188-byte MPEG-TS packets.
+List<int> _stripFakeSegmentHeaderBytes(List<int> bytes) {
+  if (bytes.length < 377) return bytes;
+  if (bytes[0] == 0x47) return bytes;
+  if (bytes.length >= 8) {
+    final box = String.fromCharCodes(bytes.sublist(4, 8));
+    if (box == 'ftyp' ||
+        box == 'styp' ||
+        box == 'moof' ||
+        box == 'sidx' ||
+        box == 'mdat' ||
+        box == 'free') {
+      return bytes;
+    }
+  }
+
+  final hasThreePackets = bytes.length >= 565;
+  final limitOffset = hasThreePackets ? bytes.length - 377 : bytes.length - 189;
+  final maxScan = limitOffset < 32768 ? limitOffset : 32768;
+  for (var i = 1; i <= maxScan; i++) {
+    if (bytes[i] == 0x47 &&
+        bytes[i + 188] == 0x47 &&
+        (!hasThreePackets || bytes[i + 376] == 0x47)) {
+      return bytes.sublist(i);
+    }
+  }
+  return bytes;
+}
+
+/// Top-level isolate worker invoked via [compute]: decrypts AES-128 segments,
+/// strips fake image headers, and stitches parts sequentially to disk with
+/// constant low RAM — keeping the main Flutter UI thread at 60 FPS.
+int _stitchPartsWorker(_StitchJobArgs args) {
   final outFile = File(args.outputFilePath);
   final raf = outFile.openSync(mode: FileMode.write);
   var totalBytes = 0;
@@ -125,10 +162,7 @@ int _stitchPartsWorker(
       final f = File(part.partFilePath);
       if (!f.existsSync()) continue;
       List<int> bytes = f.readAsBytesSync();
-      if (bytes.isEmpty) {
-        f.deleteSync();
-        continue;
-      }
+      if (bytes.isEmpty) continue;
       if (part.keyBytes != null && part.ivBytes != null) {
         final key = enc.Key(part.keyBytes!);
         final iv = enc.IV(Uint8List.fromList(part.ivBytes!));
@@ -146,11 +180,10 @@ int _stitchPartsWorker(
         }
       }
       if (args.stripFakeTsHeaders) {
-        bytes = DownloadService.stripFakeSegmentHeader(bytes);
+        bytes = _stripFakeSegmentHeaderBytes(bytes);
       }
       raf.writeFromSync(bytes);
       totalBytes += bytes.length;
-      f.deleteSync();
     }
     raf.flushSync();
   } finally {
@@ -388,8 +421,10 @@ class DownloadService extends ChangeNotifier {
       final active = activeDownloads.map((e) {
         final json = e.toJson();
         final log = json['errorLog'] as String?;
-        if (log != null && log.length > 2000) {
-          json['errorLog'] = '${log.substring(0, 2000)}\n...[truncated]';
+        if (log != null && log.length > 6000) {
+          final head = log.substring(0, 2500);
+          final tail = log.substring(log.length - 3500);
+          json['errorLog'] = '$head\n...[middle truncated]...\n$tail';
         }
         return json;
       }).toList();
@@ -675,33 +710,28 @@ class DownloadService extends ChangeNotifier {
 
   /// Strips disguised image/junk headers (e.g. PNG/GIF/JPEG/WebP bytes) that
   /// obfuscated embed players prepend before valid 188-byte MPEG-TS packets.
-  static List<int> stripFakeSegmentHeader(List<int> bytes) {
-    if (bytes.length < 377) return bytes;
-    if (bytes[0] == 0x47) return bytes;
-    if (bytes.length >= 8) {
-      final box = String.fromCharCodes(bytes.sublist(4, 8));
-      if (box == 'ftyp' ||
-          box == 'styp' ||
-          box == 'moof' ||
-          box == 'sidx' ||
-          box == 'mdat' ||
-          box == 'free') {
-        return bytes;
-      }
-    }
+  static List<int> stripFakeSegmentHeader(List<int> bytes) =>
+      _stripFakeSegmentHeaderBytes(bytes);
 
-    final hasThreePackets = bytes.length >= 565;
-    final limitOffset =
-        hasThreePackets ? bytes.length - 377 : bytes.length - 189;
-    final maxScan = limitOffset < 32768 ? limitOffset : 32768;
-    for (var i = 1; i <= maxScan; i++) {
-      if (bytes[i] == 0x47 &&
-          bytes[i + 188] == 0x47 &&
-          (!hasThreePackets || bytes[i + 376] == 0x47)) {
-        return bytes.sublist(i);
-      }
-    }
-    return bytes;
+  /// Runs segment stitching in a background isolate via [compute] so no
+  /// instance state (`this`, `Dio`, `StreamSubscription`) is ever captured.
+  @visibleForTesting
+  static Future<int> stitchPartFilesInIsolate({
+    required List<String> partFilePaths,
+    required String outputFilePath,
+    bool stripFakeTsHeaders = false,
+  }) {
+    final specs = partFilePaths
+        .map((path) => _StitchPartSpec(partFilePath: path))
+        .toList();
+    return compute(
+      _stitchPartsWorker,
+      _StitchJobArgs(
+        parts: specs,
+        outputFilePath: outputFilePath,
+        stripFakeTsHeaders: stripFakeTsHeaders,
+      ),
+    );
   }
 
   Future<HlsParseResult?> inspectHls(
@@ -893,6 +923,8 @@ class DownloadService extends ChangeNotifier {
           title: title,
           url: targetUrl,
           format: media.format,
+          mimeType: media.mimeType,
+          suggestedFilename: media.suggestedFilename,
           headers: media.headers,
           cancelToken: cancelToken,
         ),
@@ -930,20 +962,70 @@ class DownloadService extends ChangeNotifier {
     return result;
   }
 
+  String _resolveProgressiveExtension({
+    required MediaFormat format,
+    required String url,
+    String? mimeType,
+    String? suggestedFilename,
+  }) {
+    String? extractExt(String? raw) {
+      if (raw == null || raw.trim().isEmpty) return null;
+      final base = raw.trim().split('?').first.split('#').first;
+      final dotIdx = base.lastIndexOf('.');
+      if (dotIdx == -1 || dotIdx == base.length - 1) return null;
+      final ext = base.substring(dotIdx + 1).toLowerCase();
+      if (RegExp(r'^[a-z0-9]{2,6}$').hasMatch(ext)) {
+        return ext;
+      }
+      return null;
+    }
+
+    if (format == MediaFormat.mp4) return 'mp4';
+    if (format == MediaFormat.webm) return 'webm';
+
+    final fromSuggested = extractExt(suggestedFilename);
+    if (fromSuggested != null) return fromSuggested;
+
+    final uri = Uri.tryParse(url);
+    if (uri != null && uri.pathSegments.isNotEmpty) {
+      final fromPath = extractExt(uri.pathSegments.last);
+      if (fromPath != null) return fromPath;
+    }
+
+    final lowerMime = (mimeType ?? '').toLowerCase();
+    if (lowerMime.contains('video/mp4')) return 'mp4';
+    if (lowerMime.contains('video/webm')) return 'webm';
+    if (lowerMime.contains('video/x-matroska')) return 'mkv';
+    if (lowerMime.contains('video/quicktime')) return 'mov';
+    if (lowerMime.contains('audio/mpeg')) return 'mp3';
+    if (lowerMime.contains('audio/mp4')) return 'm4a';
+    if (lowerMime.contains('application/pdf')) return 'pdf';
+    if (lowerMime.contains('application/zip')) return 'zip';
+    if (lowerMime.contains('application/x-rar')) return 'rar';
+    if (lowerMime.contains('image/jpeg')) return 'jpg';
+    if (lowerMime.contains('image/png')) return 'png';
+    if (lowerMime.startsWith('video/')) return 'mp4';
+    return 'bin';
+  }
+
   Future<void> _downloadProgressive({
     required String id,
     required String title,
     required String url,
     required MediaFormat format,
+    String? mimeType,
+    String? suggestedFilename,
     required Map<String, String> headers,
     required CancelToken cancelToken,
   }) async {
     final trace = StringBuffer()
       ..writeln('=== ARJ Video Downloader Error Log ===')
       ..writeln('Time: ${DateTime.now().toIso8601String()}')
-      ..writeln('Type: Progressive Background URLSession (${format.name})')
+      ..writeln('Type: Direct File / Progressive URLSession (${format.name})')
       ..writeln('Title: $title')
       ..writeln('URL: $url')
+      ..writeln('Suggested Filename: ${suggestedFilename ?? 'none'}')
+      ..writeln('MIME: ${mimeType ?? 'unknown'}')
       ..writeln('Headers: ${_summarizeHeaders(headers)}');
 
     var completedSuccessfully = false;
@@ -956,11 +1038,18 @@ class DownloadService extends ChangeNotifier {
       final videosDir = await _getVideosDirectory();
       final ts = DateTime.now().millisecondsSinceEpoch;
       final baseName = '${_sanitizeFilename(title)}_$ts';
-      final isWebm = format == MediaFormat.webm;
-      final fileName = isWebm ? '$baseName.webm' : '$baseName.mp4';
-      final relativeDir = isWebm ? '$_workRootDirName/$id' : _privateVaultDirName;
+      final ext = _resolveProgressiveExtension(
+        format: format,
+        url: url,
+        mimeType: mimeType,
+        suggestedFilename: suggestedFilename,
+      );
+      final needsRemuxToMp4 = ext == 'webm' || ext == 'mkv';
+      final fileName = '$baseName.$ext';
+      final relativeDir =
+          needsRemuxToMp4 ? '$_workRootDirName/$id' : _privateVaultDirName;
 
-      if (isWebm) {
+      if (needsRemuxToMp4) {
         await _getPersistentWorkDir(id);
       }
 
@@ -1013,14 +1102,14 @@ class DownloadService extends ChangeNotifier {
         trace.writeln('FINAL BG ERROR: ${statusUpdate.errorSummary}');
         throw Exception(
           statusUpdate.errorSummary ??
-              'HTTP ${statusUpdate.httpCode ?? 'error'} while downloading video.',
+              'HTTP ${statusUpdate.httpCode ?? 'error'} while downloading file.',
         );
       }
 
       final downloadedPath = await task.filePath();
       var finalPath = downloadedPath;
 
-      if (isWebm) {
+      if (needsRemuxToMp4) {
         _updateItem(
           id,
           (old) => old.copyWith(
@@ -1036,9 +1125,9 @@ class DownloadService extends ChangeNotifier {
         if (remuxed) {
           finalPath = mp4Path;
         } else {
-          final fallbackWebm = p.join(videosDir.path, '$baseName.webm');
-          await File(downloadedPath).copy(fallbackWebm);
-          finalPath = fallbackWebm;
+          final fallbackFile = p.join(videosDir.path, '$baseName.$ext');
+          await File(downloadedPath).copy(fallbackFile);
+          finalPath = fallbackFile;
         }
       }
 
@@ -1311,12 +1400,13 @@ class DownloadService extends ChangeNotifier {
       );
     }
 
-    return Isolate.run(
-      () => _stitchPartsWorker((
+    return compute(
+      _stitchPartsWorker,
+      _StitchJobArgs(
         parts: stitchSpecs,
         outputFilePath: outputFilePath,
         stripFakeTsHeaders: stripFakeTsHeaders,
-      )),
+      ),
     );
   }
 

@@ -89,16 +89,33 @@ class LibraryScreen extends StatelessWidget {
     }
   }
 
-  void _openPlayer(BuildContext context, DownloadItem item) {
+  bool _isVideoFile(DownloadItem item) {
+    final ext = item.filePath?.split('.').last.toLowerCase() ?? '';
+    return ext == 'mp4' ||
+        ext == 'm4v' ||
+        ext == 'mov' ||
+        ext == 'webm' ||
+        ext == 'ts' ||
+        ext == 'mkv';
+  }
+
+  Future<void> _openItem(BuildContext context, DownloadItem item) async {
     if (item.filePath == null) return;
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => VideoPlayerScreen(
-          title: item.title,
-          filePath: item.filePath!,
+    if (_isVideoFile(item)) {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => VideoPlayerScreen(
+            title: item.title,
+            filePath: item.filePath!,
+          ),
         ),
-      ),
-    );
+      );
+    } else {
+      await Share.shareXFiles(
+        [XFile(item.filePath!)],
+        text: item.title,
+      );
+    }
   }
 
   @override
@@ -110,7 +127,7 @@ class LibraryScreen extends StatelessWidget {
           children: [
             Icon(Icons.lock_outline, size: 20),
             SizedBox(width: 8),
-            Text('Private Videos'),
+            Text('Private Vault'),
           ],
         ),
       ),
@@ -139,7 +156,7 @@ class LibraryScreen extends StatelessWidget {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        'Private in-app storage (hidden from Files & Photos) • ${videos.length} ${videos.length == 1 ? 'video' : 'videos'} ($totalSize)',
+                        'Private in-app storage (hidden from Files & Photos) • ${videos.length} ${videos.length == 1 ? 'item' : 'items'} ($totalSize)',
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                     ),
@@ -163,14 +180,19 @@ class LibraryScreen extends StatelessWidget {
                         separatorBuilder: (_, __) => const SizedBox(height: 8),
                         itemBuilder: (context, index) {
                           final item = videos[index];
+                          final isVideo = _isVideoFile(item);
                           final extLabel =
                               item.filePath?.split('.').last.toUpperCase() ??
                                   item.format.name.toUpperCase();
 
                           return Card(
                             child: ListTile(
-                              leading: const CircleAvatar(
-                                child: Icon(Icons.play_arrow),
+                              leading: CircleAvatar(
+                                child: Icon(
+                                  isVideo
+                                      ? Icons.play_arrow
+                                      : Icons.insert_drive_file_outlined,
+                                ),
                               ),
                               title: Text(
                                 item.title,
@@ -180,11 +202,11 @@ class LibraryScreen extends StatelessWidget {
                               subtitle: Text(
                                 '$extLabel • ${_formatBytes(item.totalBytes)}',
                               ),
-                              onTap: () => _openPlayer(context, item),
+                              onTap: () => _openItem(context, item),
                               trailing: PopupMenuButton<String>(
                                 onSelected: (value) async {
                                   if (value == 'play') {
-                                    _openPlayer(context, item);
+                                    await _openItem(context, item);
                                   } else if (value == 'rename') {
                                     await _showRenameDialog(context, item);
                                   } else if (value == 'export_gallery') {
@@ -200,26 +222,29 @@ class LibraryScreen extends StatelessWidget {
                                         .deleteDownload(item.id);
                                   }
                                 },
-                                itemBuilder: (_) => const [
+                                itemBuilder: (_) => [
                                   PopupMenuItem(
                                     value: 'play',
-                                    child: Text('Play in App'),
+                                    child: Text(
+                                      isVideo ? 'Play in App' : 'Open / Share',
+                                    ),
                                   ),
-                                  PopupMenuItem(
+                                  const PopupMenuItem(
                                     value: 'rename',
                                     child: Text('Rename'),
                                   ),
-                                  PopupMenuDivider(),
-                                  PopupMenuItem(
-                                    value: 'export_gallery',
-                                    child: Text('Export Copy to Photos'),
-                                  ),
-                                  PopupMenuItem(
+                                  const PopupMenuDivider(),
+                                  if (isVideo)
+                                    const PopupMenuItem(
+                                      value: 'export_gallery',
+                                      child: Text('Export Copy to Photos'),
+                                    ),
+                                  const PopupMenuItem(
                                     value: 'share',
                                     child: Text('Share Copy'),
                                   ),
-                                  PopupMenuDivider(),
-                                  PopupMenuItem(
+                                  const PopupMenuDivider(),
+                                  const PopupMenuItem(
                                     value: 'delete',
                                     child: Text('Delete'),
                                   ),
